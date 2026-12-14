@@ -2,6 +2,7 @@ import { applyD1Migrations, env } from 'cloudflare:test'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import type { Env } from '../../src/index'
+import type { NormalizedEvent } from '../../src/types'
 import { OPERATIONS_FALLBACK_PREFIX } from '../../src/lib/runtime-config'
 import {
   dispatchOperationalAlerts,
@@ -16,6 +17,8 @@ const SUB_HASH = 'a'.repeat(64)
 const EVENT_ID = 'fixture:operations-event'
 const FAILING_SINK = 'operations-observer'
 const IMPLICATED_SINK = 'operations-implicated'
+const OBSERVER = 'operations-recorder'
+const observeSpy = vi.fn(async (_event: NormalizedEvent) => {})
 const failureSpy = vi.fn(async () => {
   throw new Error('DATABASE_SECRET must never be stored')
 })
@@ -49,10 +52,13 @@ function withUnavailableDatabase(): Env {
 beforeAll(async () => {
   await applyD1Migrations(env.EVENTS_DB, env.TEST_MIGRATIONS!)
   try { registerSink(failingSink) } catch {}
+  registerSink({ type: OBSERVER, configSchema: z.object({}).strict(), send: observeSpy })
 })
 
 beforeEach(async () => {
   failureSpy.mockClear()
+  observeSpy.mockClear()
+  await env.SINKS.put(`sink:${OBSERVER}`, JSON.stringify({ type: OBSERVER }))
   await env.EVENTS_DB.exec(
     'DELETE FROM operational_alert_deliveries; DELETE FROM operational_signals; DELETE FROM deliveries; DELETE FROM events;',
   )
@@ -169,6 +175,84 @@ describe('operational signals', () => {
       'SELECT resolved_at FROM operational_signals',
     ).first<{ resolved_at: string | null }>()
     expect(resolved?.resolved_at).not.toBeNull()
+  })
+
+  it('alerts new incidents behind old, already reported signals and respects cooldown', async () => {
+    const runtime = env as unknown as Env
+    const input = { code: 'ingress-persistence-rejected' as const, eventId: EVENT_ID, stage: 'r2' as const }
+    const config = { sinks: [OBSERVER], alertCooldownMinutes: 60, staleDeliveryMinutes: 15 }
+    await env.EVENTS_DB.prepare(
+      `INSERT INTO operational_signals
+       (fingerprint, code, severity, summary, first_seen_at, last_seen_at)
+       SELECT printf('%064x', key), 'ingress-persistence-rejected', 'critical', 'Old incident', '2020', '2020'
+       FROM json_each(?)`,
+    ).bind(JSON.stringify(Array(105).fill(0))).run()
+    await env.EVENTS_DB.prepare(
+      `INSERT INTO operational_alert_deliveries (fingerprint, sink_name, alerted_occurrences)
+       SELECT fingerprint, ?, 1 FROM operational_signals`,
+    ).bind(OBSERVER).run()
+    await recordOperationalSignal(runtime, input)
+    expect(await dispatchOperationalAlerts(runtime, config)).toMatchObject({ delivered: 1, failed: 0 })
+    expect(observeSpy).toHaveBeenCalledOnce()
+    expect(observeSpy.mock.calls[0]![0].title).toBe('R2 could not store the event payloads')
+    await recordOperationalSignal(runtime, input)
+    expect((await dispatchOperationalAlerts(runtime, config)).delivered).toBe(0)
+    await env.EVENTS_DB.prepare('UPDATE operational_alert_deliveries SET next_attempt_at = ?').bind('2020').run()
+    expect((await dispatchOperationalAlerts(runtime, config)).delivered).toBe(1)
+    expect(observeSpy).toHaveBeenCalledTimes(2)
+    expect(observeSpy.mock.calls[1]![0].body).toContain('Occurrences: 2')
+  })
+
+  it('reserves one send per signal and destination across overlapping maintenance passes', async () => {
+    const runtime = env as unknown as Env
+    const config = { sinks: [OBSERVER, FAILING_SINK], alertCooldownMinutes: 60, staleDeliveryMinutes: 15 }
+    await recordOperationalSignal(runtime, { code: 'ingress-persistence-rejected', eventId: EVENT_ID })
+    await Promise.all([dispatchOperationalAlerts(runtime, config), dispatchOperationalAlerts(runtime, config)])
+    expect(observeSpy).toHaveBeenCalledOnce()
+    expect(failureSpy).toHaveBeenCalledOnce()
+    const sent = await env.EVENTS_DB.prepare(
+      'SELECT sink_name, attempts, alerted_occurrences FROM operational_alert_deliveries ORDER BY sink_name',
+    ).all()
+    expect(sent.results).toEqual([
+      { sink_name: FAILING_SINK, attempts: 1, alerted_occurrences: 0 },
+      { sink_name: OBSERVER, attempts: 1, alerted_occurrences: 1 },
+    ])
+    await env.EVENTS_DB.prepare('UPDATE operational_alert_deliveries SET next_attempt_at = ?').bind('2020').run()
+    await dispatchOperationalAlerts(runtime, config)
+    expect(observeSpy).toHaveBeenCalledOnce()
+    expect(failureSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it('continues the backlog in bounded passes and rechecks resolution before sending', async () => {
+    const runtime = env as unknown as Env
+    const config = { sinks: [OBSERVER], alertCooldownMinutes: 60, staleDeliveryMinutes: 15 }
+    for (let i = 0; i < 24; i++) {
+      await recordOperationalSignal(runtime, { code: 'ingress-persistence-rejected', eventId: String(i) })
+    }
+    const first = await dispatchOperationalAlerts(runtime, config)
+    expect(first.delivered).toBe(20)
+    expect(new Set(observeSpy.mock.calls.map(([event]) => event.id)).size).toBe(20)
+    observeSpy.mockImplementationOnce(async () => {
+      await env.EVENTS_DB.prepare("UPDATE operational_signals SET resolved_at = '2026'").run()
+    })
+    const next = await dispatchOperationalAlerts(runtime, config)
+    expect(next.delivered).toBe(1)
+    expect(new Set(observeSpy.mock.calls.map(([event]) => event.id)).size).toBe(21)
+  })
+
+  it('detects additional stale deliveries when earlier ones remain open', async () => {
+    const config = { sinks: [OBSERVER], alertCooldownMinutes: 60, staleDeliveryMinutes: 15 }
+    await env.EVENTS_DB.prepare(
+      `INSERT INTO events (id, received_at, sub_slug, sub_name, source, type, title, r2_key)
+       VALUES (?, '2020', ?, 'fixture-sub', 'fixture', 'event', 'Fixture', 'events/fixture.raw')`,
+    ).bind(EVENT_ID, SUB_HASH).run()
+    await env.EVENTS_DB.prepare(
+      `INSERT INTO deliveries (event_id, sink_name, status, created_at, updated_at)
+       SELECT ?, 'sink-' || key, 'pending', '2020', '2020' FROM json_each(?)`,
+    ).bind(EVENT_ID, JSON.stringify(Array(107).fill(0))).run()
+    for (let i = 0; i < 3; i++) await recordStaleDeliveries(env, config)
+    const total = await env.EVENTS_DB.prepare('SELECT count(*) AS total FROM operational_signals').first('total')
+    expect(total).toBe(107)
   })
 
   it('skips implicated sinks and does not recurse when an alert fails', async () => {

@@ -75,9 +75,11 @@ const SIGNAL_DEFINITIONS: Record<OperationalSignalCode, SignalDefinition> = {
 }
 
 const FALLBACK_EXPIRATION_SECONDS = 7 * 24 * 60 * 60
-const FALLBACK_IMPORT_LIMIT = 100
-const STALE_SCAN_LIMIT = 100
-const ALERT_SCAN_LIMIT = 100
+// Leave room in the scheduled invocation for storage recovery and outbox publication
+const MINUTE_MS = 60_000
+const FALLBACK_IMPORT_LIMIT = 20
+const STALE_SCAN_LIMIT = 50
+const ALERT_SCAN_LIMIT = 20
 const ALERT_RETRY_MINUTES = 5
 
 export interface OperationalSignalInput {
@@ -244,6 +246,9 @@ export async function importOperationalFallbacks(env: Env): Promise<number> {
   } catch {
     return imported
   }
+  if (!listed.list_complete) {
+    console.warn(JSON.stringify({ msg: 'operations.fallback.limited', limit: FALLBACK_IMPORT_LIMIT }))
+  }
   for (const key of listed.keys) {
     try {
       const fallback = parseFallback(await env.SUBS.get(key.name))
@@ -330,18 +335,25 @@ export async function recordStaleDeliveries(
   env: Env,
   config: OperationsConfig,
 ): Promise<number> {
-  const cutoff = new Date(Date.now() - config.staleDeliveryMinutes * 60 * 1000).toISOString()
+  const cutoff = new Date(Date.now() - config.staleDeliveryMinutes * MINUTE_MS).toISOString()
   const rows = await env.EVENTS_DB.prepare(
     `SELECT deliveries.event_id, deliveries.sink_name, events.source, events.sub_name
      FROM deliveries JOIN events ON events.id = deliveries.event_id
+     LEFT JOIN operational_signals seen ON seen.code = 'delivery-stale'
+       AND seen.event_id = deliveries.event_id AND seen.sink_name = deliveries.sink_name
+       AND seen.source = events.source AND seen.sub_name = events.sub_name
      WHERE deliveries.status IN ('pending', 'queued', 'processing', 'retrying')
        AND events.ingress_due_at IS NULL
        AND deliveries.updated_at <= ?
-     ORDER BY deliveries.updated_at ASC LIMIT ?`,
+     ORDER BY seen.last_seen_at, deliveries.updated_at, deliveries.event_id, deliveries.sink_name LIMIT ?`,
   )
-    .bind(cutoff, STALE_SCAN_LIMIT)
+    .bind(cutoff, STALE_SCAN_LIMIT + 1)
     .all<{ event_id: string; sink_name: string; source: string; sub_name: string }>()
-  for (const row of rows.results ?? []) {
+  if (rows.results.length > STALE_SCAN_LIMIT) {
+    console.warn(JSON.stringify({ msg: 'operations.stale.limited', limit: STALE_SCAN_LIMIT }))
+  }
+  const selected = rows.results.slice(0, STALE_SCAN_LIMIT)
+  for (const row of selected) {
     await recordOperationalSignal(env, {
       code: 'delivery-stale',
       source: row.source,
@@ -350,7 +362,7 @@ export async function recordStaleDeliveries(
       sinkName: row.sink_name,
     })
   }
-  return rows.results?.length ?? 0
+  return selected.length
 }
 
 function alertEvent(signal: OperationalSignalRow): NormalizedEvent {
@@ -383,75 +395,88 @@ function alertEvent(signal: OperationalSignalRow): NormalizedEvent {
   }
 }
 
+interface DueAlert extends OperationalSignalRow {
+  destination: string
+}
+
+// Claim only the observed occurrence. Acknowledgement, recovery, or a competing claim wins
+async function claimAlert(env: Env, signal: DueAlert): Promise<number | null> {
+  const now = Date.now()
+  const lease = new Date(now + ALERT_RETRY_MINUTES * MINUTE_MS).toISOString()
+  return env.EVENTS_DB.prepare(
+    `INSERT INTO operational_alert_deliveries
+       (fingerprint, sink_name, attempts, last_attempt_at, next_attempt_at)
+     SELECT fingerprint, ?, 1, ?, ? FROM operational_signals
+      WHERE fingerprint = ? AND resolved_at IS NULL AND occurrences = ?
+     ON CONFLICT(fingerprint, sink_name) DO UPDATE SET
+       attempts = attempts + 1, last_attempt_at = excluded.last_attempt_at,
+       next_attempt_at = excluded.next_attempt_at
+     WHERE alerted_occurrences < ?
+       AND (next_attempt_at IS NULL OR next_attempt_at <= excluded.last_attempt_at)
+     RETURNING attempts`,
+  ).bind(signal.destination, new Date(now).toISOString(), lease, signal.fingerprint,
+    signal.occurrences, signal.occurrences).first<number>('attempts')
+}
+
 export async function dispatchOperationalAlerts(
   env: Env,
   config: OperationsConfig,
 ): Promise<{ delivered: number; failed: number; skipped: number }> {
-  const signals = await env.EVENTS_DB.prepare(
-    `SELECT fingerprint, code, severity, source, sub_name, event_id, sink_name, summary, occurrences
-     FROM operational_signals WHERE resolved_at IS NULL
-     ORDER BY last_seen_at ASC LIMIT ?`,
-  )
-    .bind(ALERT_SCAN_LIMIT)
-    .all<OperationalSignalRow>()
+  const db = env.EVENTS_DB
+  const [totals, due] = await db.batch([
+    db.prepare('SELECT count(*) AS open FROM operational_signals WHERE resolved_at IS NULL'),
+    db.prepare(
+      `SELECT s.fingerprint, s.code, s.severity, s.source, s.sub_name, s.event_id, s.sink_name,
+              s.summary, s.occurrences, target.value AS destination
+       FROM operational_signals s CROSS JOIN json_each(?) target
+       LEFT JOIN operational_alert_deliveries a
+         ON a.fingerprint = s.fingerprint AND a.sink_name = target.value
+       WHERE s.resolved_at IS NULL AND s.sink_name IS NOT target.value
+         AND coalesce(a.alerted_occurrences, 0) < s.occurrences
+         AND (a.next_attempt_at IS NULL OR a.next_attempt_at <= ?)
+       ORDER BY coalesce(a.next_attempt_at, s.first_seen_at), s.fingerprint, target.value
+       LIMIT ?`,
+    ).bind(JSON.stringify(config.sinks), nowIso(), ALERT_SCAN_LIMIT + 1),
+  ]) as [D1Result<{ open: number }>, D1Result<DueAlert>]
+  const candidates = due.results
+  if (candidates.length > ALERT_SCAN_LIMIT) {
+    console.warn(JSON.stringify({ msg: 'operations.alerts.limited', limit: ALERT_SCAN_LIMIT }))
+  }
   let delivered = 0
   let failed = 0
-  let skipped = 0
-  const timestamp = nowIso()
-  for (const signal of signals.results ?? []) {
-    for (const sinkName of config.sinks) {
-      if (signal.sink_name === sinkName) {
-        skipped += 1
-        continue
-      }
-      await env.EVENTS_DB.prepare(
-        `INSERT OR IGNORE INTO operational_alert_deliveries
-         (fingerprint, sink_name) VALUES (?, ?)`,
-      ).bind(signal.fingerprint, sinkName).run()
-      const state = await env.EVENTS_DB.prepare(
-        `SELECT alerted_occurrences, attempts, next_attempt_at
-         FROM operational_alert_deliveries WHERE fingerprint = ? AND sink_name = ?`,
+  for (const signal of candidates.slice(0, ALERT_SCAN_LIMIT)) {
+    const attempt = await claimAlert(env, signal)
+    if (attempt === null) continue
+    const result = await dispatchSink(env, alertEvent(signal), signal.destination, {
+      eventId: `operations:${signal.fingerprint}`,
+      sinkName: signal.destination,
+      generation: signal.occurrences,
+      attempt,
+    }).catch(() => ({ ok: false }))
+    const retryMinutes = result.ok
+      ? config.alertCooldownMinutes
+      : Math.min(config.alertCooldownMinutes, ALERT_RETRY_MINUTES)
+    const nextAttemptAt = new Date(Date.now() + retryMinutes * MINUTE_MS).toISOString()
+    await db.prepare(
+      `UPDATE operational_alert_deliveries SET
+         alerted_occurrences = coalesce(?, alerted_occurrences),
+         next_attempt_at = ?, last_error = ?, delivered_at = ?
+       WHERE fingerprint = ? AND sink_name = ? AND attempts = ?`,
+    )
+      .bind(
+        result.ok ? signal.occurrences : null,
+        nextAttemptAt,
+        result.ok ? null : 'operations alert delivery failed',
+        result.ok ? nowIso() : null,
+        signal.fingerprint,
+        signal.destination,
+        attempt,
       )
-        .bind(signal.fingerprint, sinkName)
-        .first<{ alerted_occurrences: number; attempts: number; next_attempt_at: string | null }>()
-      if (
-        !state ||
-        state.alerted_occurrences >= signal.occurrences ||
-        (state.next_attempt_at !== null && state.next_attempt_at > timestamp)
-      ) {
-        skipped += 1
-        continue
-      }
-      const result = await dispatchSink(env, alertEvent(signal), sinkName, {
-        eventId: `operations:${signal.fingerprint}`,
-        sinkName,
-        generation: signal.occurrences,
-        attempt: state.attempts + 1,
-      })
-      const retryMinutes = result.ok
-        ? config.alertCooldownMinutes
-        : Math.min(config.alertCooldownMinutes, ALERT_RETRY_MINUTES)
-      const nextAttemptAt = new Date(Date.now() + retryMinutes * 60 * 1000).toISOString()
-      await env.EVENTS_DB.prepare(
-        `UPDATE operational_alert_deliveries SET
-           alerted_occurrences = ?, attempts = attempts + 1, last_attempt_at = ?,
-           next_attempt_at = ?, last_error = ?, delivered_at = ?
-         WHERE fingerprint = ? AND sink_name = ?`,
-      )
-        .bind(
-          result.ok ? signal.occurrences : state.alerted_occurrences,
-          timestamp,
-          nextAttemptAt,
-          result.ok ? null : 'operations alert delivery failed',
-          result.ok ? timestamp : null,
-          signal.fingerprint,
-          sinkName,
-        )
-        .run()
-      if (result.ok) delivered += 1
-      else failed += 1
-    }
+      .run()
+    if (result.ok) delivered += 1
+    else failed += 1
   }
+  const skipped = totals.results[0]!.open * config.sinks.length - delivered - failed
   return { delivered, failed, skipped }
 }
 
