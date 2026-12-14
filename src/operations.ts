@@ -183,6 +183,10 @@ async function upsertSignal(
        severity = excluded.severity,
        summary = excluded.summary,
        last_seen_at = excluded.last_seen_at,
+       episode_occurrence = CASE WHEN operational_signals.resolved_at IS NULL
+         THEN operational_signals.episode_occurrence ELSE operational_signals.occurrences + 1 END,
+       episode_started_at = CASE WHEN operational_signals.resolved_at IS NULL
+         THEN operational_signals.episode_started_at ELSE excluded.last_seen_at END,
        occurrences = operational_signals.occurrences + 1,
        resolved_at = NULL,
        resolution_reason = NULL`,
@@ -409,6 +413,7 @@ function alertEvent(signal: OperationalSignalRow): NormalizedEvent {
 
 interface DueAlert extends OperationalSignalRow {
   destination: string
+  episode_occurrence: number
 }
 
 // Claim only the observed occurrence. Acknowledgement, recovery, or a competing claim wins
@@ -417,29 +422,35 @@ async function claimAlert(env: Env, signal: DueAlert): Promise<number | null> {
   const lease = new Date(now + ALERT_RETRY_MINUTES * MINUTE_MS).toISOString()
   return env.EVENTS_DB.prepare(
     `INSERT INTO operational_alert_deliveries
-       (fingerprint, sink_name, attempts, last_attempt_at, next_attempt_at)
-     SELECT fingerprint, ?, 1, ?, ? FROM operational_signals
+       (fingerprint, sink_name, attempts, last_attempt_at, next_attempt_at, attempted_occurrences)
+     SELECT fingerprint, ?, 1, ?, ?, occurrences FROM operational_signals
       WHERE fingerprint = ? AND resolved_at IS NULL AND occurrences = ?
      ON CONFLICT(fingerprint, sink_name) DO UPDATE SET
        attempts = attempts + 1, last_attempt_at = excluded.last_attempt_at,
-       next_attempt_at = excluded.next_attempt_at
+       next_attempt_at = excluded.next_attempt_at,
+       attempted_occurrences = excluded.attempted_occurrences,
+       failure_count = CASE WHEN attempted_occurrences < ? THEN 0 ELSE failure_count END,
+       failure_since = CASE WHEN attempted_occurrences < ? THEN NULL ELSE failure_since END,
+       permanent_failure = CASE WHEN attempted_occurrences < ? THEN 0 ELSE permanent_failure END
      WHERE alerted_occurrences < ?
        AND (next_attempt_at IS NULL OR next_attempt_at <= excluded.last_attempt_at)
      RETURNING attempts`,
   ).bind(signal.destination, new Date(now).toISOString(), lease, signal.fingerprint,
-    signal.occurrences, signal.occurrences).first<number>('attempts')
+    signal.occurrences, signal.episode_occurrence, signal.episode_occurrence, signal.episode_occurrence,
+    signal.occurrences).first<number>('attempts')
 }
 
 export async function dispatchOperationalAlerts(
   env: Env,
   config: OperationsConfig,
+  scheduledTime?: number,
 ): Promise<{ delivered: number; failed: number; skipped: number }> {
   const db = env.EVENTS_DB
   const [totals, due] = await db.batch([
     db.prepare('SELECT count(*) AS open FROM operational_signals WHERE resolved_at IS NULL'),
     db.prepare(
       `SELECT s.fingerprint, s.code, s.severity, s.source, s.sub_name, s.event_id, s.sink_name,
-              s.summary, s.occurrences, target.value AS destination
+              s.summary, s.occurrences, s.episode_occurrence, target.value AS destination
        FROM operational_signals s CROSS JOIN json_each(?) target
        LEFT JOIN operational_alert_deliveries a
          ON a.fingerprint = s.fingerprint AND a.sink_name = target.value
@@ -464,15 +475,20 @@ export async function dispatchOperationalAlerts(
       sinkName: signal.destination,
       generation: signal.occurrences,
       attempt,
-    }).catch(() => ({ ok: false }))
+    }).catch(() => ({ ok: false, permanent: false }))
     const retryMinutes = result.ok
       ? config.alertCooldownMinutes
       : Math.min(config.alertCooldownMinutes, ALERT_RETRY_MINUTES)
-    const nextAttemptAt = new Date(Date.now() + retryMinutes * MINUTE_MS).toISOString()
+    // Anchor retries to the scheduled tick so network latency cannot skip the next sweep
+    const base = result.ok ? Date.now() : scheduledTime ?? Date.now()
+    const nextAttemptAt = new Date(base + retryMinutes * MINUTE_MS).toISOString()
     await db.prepare(
       `UPDATE operational_alert_deliveries SET
          alerted_occurrences = coalesce(?, alerted_occurrences),
-         next_attempt_at = ?, last_error = ?, delivered_at = ?
+         next_attempt_at = ?, last_error = ?, delivered_at = ?,
+         failure_count = CASE WHEN ? THEN 0 ELSE failure_count + 1 END,
+         failure_since = CASE WHEN ? THEN NULL ELSE coalesce(failure_since, last_attempt_at) END,
+         permanent_failure = ?
        WHERE fingerprint = ? AND sink_name = ? AND attempts = ?`,
     )
       .bind(
@@ -480,6 +496,7 @@ export async function dispatchOperationalAlerts(
         nextAttemptAt,
         result.ok ? null : 'operations alert delivery failed',
         result.ok ? nowIso() : null,
+        Number(result.ok), Number(result.ok), Number(result.permanent === true),
         signal.fingerprint,
         signal.destination,
         attempt,
@@ -494,11 +511,12 @@ export async function dispatchOperationalAlerts(
 
 export async function runOperationalMaintenance(
   env: Env,
+  scheduledTime?: number,
 ): Promise<{ imported: number; stale: number; delivered: number; failed: number; skipped: number }> {
   const imported = await importOperationalFallbacks(env)
   const config = await loadOperationsConfig(env)
   if (!config) return { imported, stale: 0, delivered: 0, failed: 0, skipped: 0 }
   const stale = await recordStaleDeliveries(env, config)
-  const alerts = await dispatchOperationalAlerts(env, config)
+  const alerts = await dispatchOperationalAlerts(env, config, scheduledTime)
   return { imported, stale, ...alerts }
 }

@@ -61,6 +61,9 @@ it('shares observed manual-token cooldown across descriptors that use the same c
   expect(githubAuthDescriptorSchema.safeParse({
     ...first, tokenSecretName: 'INGRESS_RECOVERY_KEYS',
   }).success).toBe(false)
+  expect(githubAuthDescriptorSchema.safeParse({
+    ...first, tokenSecretName: 'HOOKRELAY_STATUS_TOKEN',
+  }).success).toBe(false)
   const second = githubAuthDescriptorSchema.parse({
     ...first,
     id: 'other-descriptor',

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { parse } from 'jsonc-parser'
+import { WATCHDOG_PATH } from '../../src/lib/runtime-config.ts'
 import { checkProductionMigrations, parseReleaseMigrationConfig } from '../../scripts/release-check.ts'
 
 const SECRET = 'synthetic-private-marker-DO-NOT-RETAIN'
@@ -141,6 +142,15 @@ test('unknown handler metadata and invalid strings cannot become telemetry label
   assert.equal(sanitizeTailEvent(SECRET), null)
 })
 
+test('dedicated-zone rule admits only an exact watchdog GET outside existing paths', async () => {
+  const rules = parse(await readFile(new URL('../../scripts/waf-rules.example.jsonc', import.meta.url), 'utf8')).rules
+  const [block] = rules
+  assert.equal(block.action, 'block')
+  const exception = `and not (http.request.method eq "GET" and http.request.uri.path eq "${WATCHDOG_PATH}")`
+  assert.equal(block.expression.endsWith(exception), true)
+  assert.equal(block.expression.slice(0, -exception.length).includes('/api/'), false)
+})
+
 test('queue cron email and operator routes use fixed categories without private labels', async () => {
   const { sanitizeTailEvent } = await import('../../src/telemetry/tail.ts')
   for (const [source, handler, route] of [
@@ -150,6 +160,8 @@ test('queue cron email and operator routes use fixed categories without private 
     [{ request: { url: `https://hooks.example/admin/events/${SECRET}/raw`, method: 'GET' } }, 'fetch', 'admin'],
     [{ request: { url: `https://hooks.example/management/github-app-key-verification?proof=${SECRET}`, method: 'POST' } }, 'fetch', 'github_app_key_verification'],
     [{ request: { url: 'https://hooks.example/admin/api/v1', method: 'POST' } }, 'fetch', 'management'],
+    [{ request: { url: `https://hooks.example${WATCHDOG_PATH}?value=${SECRET}`, headers: { authorization: SECRET }, method: 'GET' } }, 'fetch', 'watchdog'],
+    [{ request: { url: `https://hooks.example${WATCHDOG_PATH}/extra`, method: 'GET' } }, 'fetch', 'other'],
     [{ request: { url: `https://hooks.example/${SECRET}`, method: SECRET } }, 'fetch', 'other'],
   ]) {
     const result = sanitizeTailEvent(event({ event: source }))

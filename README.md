@@ -101,7 +101,7 @@ Steps:
    ./scripts/deploy-waf.sh hooks.example.com          # dry-run, shows the plan
    ./scripts/deploy-waf.sh hooks.example.com --apply   # deploy
    ```
-   The default rule is a Free-plan-compatible default-deny: it edge-blocks every path that is not `/hook/*`, `/admin`, or `/admin/*`, using operators allowed on all plans. A blocked request terminates at Cloudflare's edge and never invokes the Worker, so it does not count against the Workers request quota -- this is a cost optimization, not a correctness gate (the Worker already 404s unknown paths and 401s bad signatures on its own). `deploy-waf.sh` appends its rule by description and leaves any other rules in your custom ruleset untouched. See `scripts/waf-rules.example.jsonc` for the rule and the tradeoff it accepts.
+   The dedicated-zone example allows `/hook/*`, `/admin`, `/admin/*`, Cloudflare's reserved `/cdn-cgi/*` paths and the exact `GET /api/watchdog/status` request. Other requests stop at the edge. The installer replaces a matching rule by description or appends one if absent. For a shared zone, preserve the existing host conditions and unrelated services. Applying the dedicated-zone example verbatim can overwrite those protections.
 10. Configure Cloudflare Access for `/admin/*` to require login (email OTP or GitHub OAuth, your choice). Note the AUD tag for step 4.
 11. Smoke test (see "Smoke tests" below).
 
@@ -150,6 +150,7 @@ Set with `npx wrangler secret put <NAME>`. Wrangler lists their names but does n
 | Secret | What it is |
 | --- | --- |
 | `INGRESS_RECOVERY_KEYS` | Required Worker secret for [encrypted payload recovery and rotation](docs/ingress-recovery.md). Use independent 32-byte random keys encoded as padded base64. |
+| `HOOKRELAY_STATUS_TOKEN` | Optional dedicated bearer credential for [independent observation](#independent-observation). Keep it separate from sender, delivery, management and recovery credentials. |
 | `CF_ACCESS_TEAM_DOMAIN` | Your Zero Trust team subdomain (the part before `.cloudflareaccess.com`). Identifies your org, so it is a secret rather than a committed var. |
 | `CF_ACCESS_AUD` | The AUD tag of the Access application protecting `/admin/*`. |
 | `HMAC_<label>` | Per-subscription HMAC key for signed senders, such as GitHub or structured CloudEvents. The name is your choice; it is referenced by `auth.secretEnv` in `routes.jsonc`. |
@@ -448,9 +449,29 @@ If D1 is temporarily unavailable while a signal is being recorded, the Worker wr
 
 When `operations` is configured, scheduled maintenance detects deliveries that exceed `staleDeliveryMinutes` and sends due alerts directly to the named sinks. Each pass imports up to 20 fallback records, checks up to 50 stale deliveries with unseen cases first, and attempts up to 20 eligible signal and destination pairs in due order. Already reported signals, destinations in cooldown and the sink implicated by a failure cannot crowd out new alerts. A successful delivery or manual redrive resolves the corresponding delivery condition and retains its history.
 
-Before sending, the Worker rechecks the open occurrence and reserves the destination for five minutes. Successful sends apply `alertCooldownMinutes`. Failed sends store a fixed error and retry after the shorter of five minutes or the cooldown, without generating another signal. A crash after sending but before recording the result can still lead to a duplicate after the reservation expires. Check the protected alert history when investigating ambiguous outcomes.
+Before sending, the Worker rechecks the open occurrence and reserves the destination for five minutes. Successful sends apply `alertCooldownMinutes`. Failed sends store a fixed error and retry on the next eligible scheduled tick. The retry deadline is the shorter of five minutes or the cooldown from the scheduled tick, so transport latency does not cost an extra sweep. Failed alert sends do not create recursive signals. A crash after sending but before recording the result can still lead to a duplicate after the reservation expires. Check the protected alert history when investigating ambiguous outcomes.
 
 The Access-protected `/admin/health` page shows storage backlog and capacity, delivery totals, the oldest active delivery, recent redacted signals, alert state, last accepted event per subscription, last successful delivery per sink, and configured retention. Select `Awaiting storage` to see the original decisions and next eligible recovery times. From a filtered `Needs attention` view, `Retry matching deliveries` opens a confirmation page that rechecks the filters on POST, requires the browser's same origin, redrives only still-exhausted rows, enforces a fixed batch maximum, and reports succeeded, skipped, and capped selections. Individual retry remains available for a single exhausted sink.
+
+### Independent observation
+
+An external observer can check `GET /api/watchdog/status` once per minute and notify independently of this Worker. Apply all D1 migrations before deployment, including `0021_watchdog.sql`. Provision a separate random 32-byte, unpadded base64url credential through the secret input for `HOOKRELAY_STATUS_TOKEN` and the observer's private credential file. Send it only in `Authorization: Bearer <token>` over HTTPS. The route returns 404 when disabled or misconfigured, 401 for a rejected credential, 405 for an authenticated method other than GET and 503 for unavailable database evidence. No administrative grant is required. Remove the observer configuration before retiring the credential.
+
+For a default-deny edge policy, admit only the exact GET path on the relay hostname within the existing path condition. Keep other firewall checks and Access protections intact. After deploying the Worker and token, verify a credential-free GET returns the Worker's empty 401 and the observer's authenticated request returns fresh JSON. Investigate HTML denial pages and redirects before enabling the check. For a configured telemetry consumer, the fixed route category is `watchdog`.
+
+The non-cacheable JSON response has `version: 1`, `readAt`, `intakeReady` (valid recovery key), `alertsEnabled` (readable, valid operations configuration), `sweep`, `alerts` and `unreportedRecoveries`. Timestamps use UTC ISO 8601 with milliseconds. Wait for a completed scheduled pass before enabling the observer. A null `sweep` means no completion has been recorded. Age the last completed pass from `sweep.scheduledAt` on the observer's clock and check that `sweep.completedAt` follows it. A successful status request alone cannot prove that scheduled work ran or that a recipient saw a message.
+
+Each open signal contributes to at most one alert count. Confirmed delivery through an eligible destination covers that occurrence, including repeats during its cooldown. Otherwise the observer can distinguish the following conditions.
+
+| Field under `alerts` | Meaning |
+| --- | --- |
+| `selfExcluded` | Every configured recipient is implicated by this signal. |
+| `permanent` | All eligible routes rejected the alert with a non-transient HTTP error. |
+| `retryFailed` | No route succeeded and a retry also failed. |
+| `overdue` | An initial send or retry has stalled for seven minutes, allowing a dispatch interval and scheduler jitter. |
+| `pending` | A route still has time to deliver or retry. |
+
+Escalate actionable counts directly through the independent observer. Keep the existing alert retry and acknowledgement process. The monotonic `unreportedRecoveries` counter records automatic resolutions without a confirmed alert in that episode at closure. Track changes after an initial baseline to catch brief disruptions. Explicit dispositions and existing closed signals are excluded. An in-flight send can still finish after resolution. The counter and last completed sweep occupy one row. Polls perform read-only configuration and aggregate queries over open signals and configured destinations. No event payload, route identifier, destination URL or error text is returned. At a one-minute cadence the observer adds 1,440 reads of this endpoint per day, and the five-minute schedule updates one sweep receipt per completed run. The observer needs its own health check and notification path.
 
 ## Scoped management
 

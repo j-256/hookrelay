@@ -19,6 +19,8 @@ import { handleEmail, type IncomingEmailMessage } from './email'
 import { recoverIngress } from './ingress-recovery'
 import { handleHook } from './router'
 import { runOperationalMaintenance } from './operations'
+import { completeSweep, handleWatchdog } from './watchdog'
+import { WATCHDOG_PATH } from './lib/runtime-config'
 import { runD1Retention } from './retention'
 import { handleManagement } from './management'
 import { MANAGEMENT_PATH } from './management/contract'
@@ -37,6 +39,7 @@ export interface Env {
   EVENTS_DB: D1Database
   EVENTS_RAW: R2Bucket
   INGRESS_RECOVERY_KEYS: string
+  HOOKRELAY_STATUS_TOKEN?: string
   DELIVERY_QUEUE: Queue<DeliveryMessage>
   DELIVERY_QUEUE_NAME?: string
   DELIVERY_DLQ_NAME?: string
@@ -63,6 +66,7 @@ export interface Env {
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
+    if (url.pathname === WATCHDOG_PATH) return handleWatchdog(request, env)
     if (url.pathname === GITHUB_APP_KEY_VERIFICATION_PATH) return handleGitHubAppKeyVerification(request, env)
     if (url.pathname === HANDOFF_PRIVATE_PATH) return handleHandoffPrivate(request, env)
     if (url.pathname.startsWith(LIFECYCLE_INPUT_PATH)) return handleLifecycleInput(request, env)
@@ -118,7 +122,8 @@ export default {
     await handleEmail(message, env, ctx)
   },
 
-  async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+  async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+    const scheduledTime = controller.scheduledTime ?? Date.now()
     await recoverIngress(env)
     const result = await enqueuePendingDeliveries(env)
     if (result.queued > 0 || result.deferred > 0) {
@@ -137,7 +142,7 @@ export default {
         deleted: retention.deleted,
       }))
     }
-    const operations = await runOperationalMaintenance(env)
+    const operations = await runOperationalMaintenance(env, scheduledTime)
     if (
       operations.imported > 0 ||
       operations.stale > 0 ||
@@ -160,5 +165,6 @@ export default {
     } catch {
       console.log(JSON.stringify({ level: 'warn', msg: 'management.receipts.prune_deferred' }))
     }
+    await completeSweep(env.EVENTS_DB, scheduledTime)
   },
 } satisfies ExportedHandler<Env>
