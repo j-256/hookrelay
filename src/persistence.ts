@@ -1,3 +1,4 @@
+import { writePayloads } from './ingress-storage'
 import type { Env } from './index'
 import type { FanoutResult, NormalizedEvent } from './types'
 
@@ -11,55 +12,14 @@ export function primaryKey(event: Pick<NormalizedEvent, 'source' | 'id'>): strin
   return `${event.source}:${event.id}`
 }
 
-export function r2Keys(
-  event: Pick<NormalizedEvent, 'source' | 'id'>,
-  receivedAtIso: string,
-): { raw: string; json: string } {
-  const date = receivedAtIso.slice(0, 10).split('-')
-  const safe = primaryKey(event).replace(/[/:]/g, '_')
-  const prefix = `events/${date[0]}/${date[1]}/${date[2]}/${safe}`
+export function r2Keys(receivedAtIso: string, id = crypto.randomUUID()): { raw: string; json: string } {
+  const date = receivedAtIso.slice(0, 10).replaceAll('-', '/')
+  const prefix = `events/${date}/${id}`
   return { raw: `${prefix}.raw`, json: `${prefix}.json` }
 }
 
 export function normalizedR2Key(rawKey: string): string {
   return rawKey.endsWith('.raw') ? `${rawKey.slice(0, -4)}.json` : `${rawKey}.json`
-}
-
-async function persistR2Objects(
-  env: Env,
-  keys: { raw: string; json: string },
-  event: NormalizedEvent,
-  rawBody: Uint8Array,
-  contentType: string,
-  onlyIfMissing = false,
-): Promise<void> {
-  try {
-    const existing = onlyIfMissing
-      ? await Promise.all([env.EVENTS_RAW.head(keys.raw), env.EVENTS_RAW.head(keys.json)])
-      : [null, null]
-    const writes: Promise<unknown>[] = []
-    if (!existing[0]) {
-      writes.push(env.EVENTS_RAW.put(keys.raw, rawBody, {
-        httpMetadata: { contentType },
-      }))
-    }
-    if (!existing[1]) {
-      writes.push(env.EVENTS_RAW.put(keys.json, JSON.stringify(event), {
-        httpMetadata: { contentType: 'application/json' },
-      }))
-    }
-    await Promise.all(writes)
-  } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err)
-    console.log(JSON.stringify({
-      level: 'error',
-      msg: 'persist.r2.failed',
-      eventId: primaryKey(event),
-      r2Key: keys.raw,
-      errMsg,
-    }))
-    throw new Error(`R2 put failed after D1 insert (orphan row ${primaryKey(event)}): ${errMsg}`)
-  }
 }
 
 export async function persistEvent(
@@ -70,9 +30,10 @@ export async function persistEvent(
   subHash: string,
 ): Promise<PersistResult> {
   const receivedAt = new Date().toISOString()
-  const keys = r2Keys(event, receivedAt)
+  const keys = r2Keys(receivedAt)
   const id = primaryKey(event)
 
+  const payload = { raw: rawBody, json: JSON.stringify(event), contentType }
   const insert = await env.EVENTS_DB.prepare(
     `INSERT OR IGNORE INTO events
        (id, received_at, sender_at, sub_slug, sub_name, source, type, title, url, severity, r2_key, fanout_results)
@@ -99,11 +60,11 @@ export async function persistEvent(
       .first<{ received_at: string; r2_key: string }>()
     if (!existing) throw new Error(`duplicate event row disappeared: ${id}`)
     const existingKeys = { raw: existing.r2_key, json: normalizedR2Key(existing.r2_key) }
-    await persistR2Objects(env, existingKeys, event, rawBody, contentType, true)
+    await writePayloads(env.EVENTS_RAW, { keys: existingKeys, ...payload })
     return { duplicate: true, r2Keys: existingKeys, receivedAt: existing.received_at }
   }
 
-  await persistR2Objects(env, keys, event, rawBody, contentType)
+  await writePayloads(env.EVENTS_RAW, { keys, ...payload })
 
   return { duplicate: false, r2Keys: keys, receivedAt }
 }

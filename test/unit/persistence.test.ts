@@ -34,17 +34,12 @@ describe('primaryKey', () => {
 })
 
 describe('r2Keys', () => {
-  it('produces .raw and .json keys partitioned by date', () => {
-    const event = makeEvent({ source: 'github', id: 'abc/def' })
-    const keys = r2Keys(event, '2026-06-06T00:00:00.000Z')
-    expect(keys.raw).toBe('events/2026/06/06/github_abc_def.raw')
-    expect(keys.json).toBe('events/2026/06/06/github_abc_def.json')
-  })
-
-  it('replaces : in event id with _', () => {
-    const event = makeEvent({ source: 'statuspage', id: 'a:b' })
-    const keys = r2Keys(event, '2026-06-06T00:00:00.000Z')
-    expect(keys.raw).toContain('statuspage_a_b.raw')
+  it('isolates new events from earlier objects even when an event ID is reused', () => {
+    const timestamp = '2026-06-06T00:00:00.000Z'
+    const keys = r2Keys(timestamp)
+    expect(keys.raw).toMatch(/^events\/2026\/06\/06\/[a-f0-9-]{36}\.raw$/)
+    expect(keys.json).toBe(keys.raw.replace('.raw', '.json'))
+    expect(r2Keys(timestamp).raw).not.toBe(keys.raw)
   })
 })
 

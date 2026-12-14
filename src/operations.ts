@@ -1,3 +1,4 @@
+import { INGRESS_FAILURES, type IngressStage } from './ingress-storage'
 import { dispatchSink } from './fanout'
 import type { Env } from './index'
 import { readRuntimeConfiguration } from './configuration/authority'
@@ -81,6 +82,7 @@ const ALERT_RETRY_MINUTES = 5
 
 export interface OperationalSignalInput {
   code: OperationalSignalCode
+  stage?: IngressStage
   source?: string
   subName?: string
   eventId?: string
@@ -131,6 +133,8 @@ function parseFallback(value: string | null): FallbackSignal | null {
       version: 1,
       code: parsed.code,
       observedAt: parsed.observedAt,
+      ...(typeof parsed.stage === 'string' && Object.hasOwn(INGRESS_FAILURES, parsed.stage)
+        ? { stage: parsed.stage as IngressStage } : {}),
       ...(optionalText(parsed.source) ? { source: optionalText(parsed.source) } : {}),
       ...(optionalText(parsed.subName) ? { subName: optionalText(parsed.subName) } : {}),
       ...(optionalText(parsed.eventId) ? { eventId: optionalText(parsed.eventId) } : {}),
@@ -180,7 +184,9 @@ async function upsertSignal(
       input.subName ?? null,
       input.eventId ?? null,
       input.sinkName ?? null,
-      definition.summary,
+      input.code === 'ingress-persistence-rejected' && input.stage
+        ? INGRESS_FAILURES[input.stage]
+        : definition.summary,
       observedAt,
       observedAt,
     )

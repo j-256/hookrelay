@@ -1,3 +1,5 @@
+import { IngressFailure, type IngressStage } from './ingress-storage'
+import { recordOperationalSignal } from './operations'
 import { prepareDeliveries } from './delivery'
 import type { Env } from './index'
 import { applySubscriptionFilter, eventPassesFilter } from './lib/event-filter'
@@ -44,16 +46,33 @@ export async function ingestEvent(
   subscriptionHash: string,
   subscription: Subscription,
 ): Promise<IngestResult> {
+  const started = Date.now()
+  const eventId = primaryKey(event)
   const planned = planEventDeliveries(event, subscription)
-  const persisted = await persistEvent(
-    env,
-    planned.event,
-    rawBody,
-    contentType,
-    subscriptionHash,
-  )
-  const eventId = primaryKey(planned.event)
-  const enqueue = await prepareDeliveries(env, eventId, planned.deliveries)
+  let stage: IngressStage = 'd1-event'
+  let persisted
+  let enqueue
+  try {
+    persisted = await persistEvent(env, planned.event, rawBody, contentType, subscriptionHash)
+    stage = 'd1-deliveries'
+    enqueue = await prepareDeliveries(env, eventId, planned.deliveries)
+  } catch (error) {
+    const failure = error instanceof IngressFailure ? error : new IngressFailure(stage)
+    await recordOperationalSignal(env, {
+      code: 'ingress-persistence-rejected',
+      stage: failure.stage,
+      source: event.source,
+      subName: subscription.name,
+      eventId,
+    })
+    console.error(JSON.stringify({
+      msg: 'ingress.persistence.rejected',
+      stage: failure.stage,
+      attempts: failure.attempts,
+      elapsedMs: Date.now() - started,
+    }))
+    throw failure
+  }
 
   if (enqueue.deferred > 0) {
     console.log(JSON.stringify({

@@ -4,7 +4,6 @@ import { ingestEvent } from './ingest'
 import { withSubscriptionFallbackUrl } from './lib/event-url'
 import { hashSubscriptionSlug, SUBSCRIPTION_SLUG_PATTERN, subscriptionKvKey } from './lib/subscription'
 import { recordOperationalSignal } from './operations'
-import { primaryKey } from './persistence'
 import { HandoffUnavailableError } from './lib/github-handoff'
 import type { Env } from './index'
 import type { Subscription } from './types'
@@ -167,13 +166,6 @@ export async function handleHook(
   try {
     ingested = await ingestEvent(env, event, rawBody, contentType, slugHash, sub)
   } catch {
-    await recordOperationalSignal(env, {
-      code: 'ingress-persistence-rejected',
-      source: sub.source,
-      subName: sub.name,
-      eventId: primaryKey(event),
-    })
-    console.log(JSON.stringify({ level: 'error', msg: 'ingress.persistence.rejected' }))
     return new Response('internal error', { status: 500 })
   }
 
