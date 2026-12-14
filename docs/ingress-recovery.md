@@ -14,6 +14,9 @@ To rotate keys, set the secret to `new,previous` (two base64 values, no whitespa
 
 ## Diagnose an incident
 
+Open `/admin/health` and follow **Awaiting storage** to `/admin/events?delivery=recovery`. The count covers events, including filtered events and routes without sinks. Use the oldest age and encoded bytes in use to judge urgency. The event list shows UTC receipt times with millisecond precision, scheduled attempts and when the next pass may retry. A held delivery cannot be redriven. The raw endpoint returns `503` with `Retry-After` while storage is incomplete, even if one object already exists.
+
+The dashboard excludes held events from the delivery totals and last accepted time. For older events without a completion marker, a recorded delivery decision is required to count as accepted. This omits historical routes without decisions, including intentional empty destinations.
 | Observation | Operator action |
 | --- | --- |
 | R2 storage failure | Check bucket write errors and the recovery backlog. Let the scheduled pass retry. A surviving object is preserved. |

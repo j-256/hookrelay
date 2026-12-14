@@ -6,7 +6,7 @@ import { parseRetentionConfig, RETENTION_CONFIG_KEY } from '../lib/runtime-confi
 import { verifyAccessJwt } from './access'
 import { ADMIN_STYLES } from './styles'
 
-const DELIVERY_VIEWS = ['attention', 'active', 'delivered'] as const
+const DELIVERY_VIEWS = ['attention', 'recovery', 'active', 'delivered'] as const
 type DeliveryView = (typeof DELIVERY_VIEWS)[number]
 
 export interface Filters {
@@ -69,6 +69,8 @@ interface Row {
   title: string
   url: string | null
   severity: string | null
+  ingress_due_at: string | null
+  ingress_attempts: number
   fanout_results: string
   delivery_results: FanoutResults
 }
@@ -122,6 +124,9 @@ export function buildEventWhere(f: Filters): { clause: string; binds: unknown[] 
     where.push('events.received_at >= ?')
     binds.push(sinceIso)
   }
+  if (f.delivery) where.push(f.delivery === 'recovery'
+    ? 'events.ingress_due_at IS NOT NULL'
+    : 'events.ingress_due_at IS NULL')
   if (f.delivery === 'attention') {
     where.push(`EXISTS (
       SELECT 1 FROM deliveries delivery_filter
@@ -160,7 +165,8 @@ async function queryEvents(env: Env, f: Filters): Promise<EventPage> {
 
   const sql =
     'SELECT events.id, events.received_at, events.sub_name, events.source, events.type, ' +
-    'events.title, events.url, events.severity, events.fanout_results FROM events' +
+    'events.title, events.url, events.severity, events.ingress_due_at, events.ingress_attempts, ' +
+    'events.fanout_results FROM events' +
     clause +
     ' ORDER BY events.received_at DESC LIMIT ? OFFSET ?'
   const offset = (f.page - 1) * PAGE_SIZE
@@ -234,9 +240,7 @@ function formatTimestamp(value: string): { date: string; time: string } {
   const parsed = new Date(value)
   if (Number.isNaN(parsed.getTime())) return { date: value, time: '' }
   const date = `${MONTH_NAMES[parsed.getUTCMonth()]} ${parsed.getUTCDate()}, ${parsed.getUTCFullYear()}`
-  const time = [parsed.getUTCHours(), parsed.getUTCMinutes(), parsed.getUTCSeconds()]
-    .map((part) => String(part).padStart(2, '0'))
-    .join(':')
+  const time = parsed.toISOString().slice(11, parsed.getUTCMilliseconds() ? 23 : 19)
   return { date, time: `${time} UTC` }
 }
 
@@ -266,10 +270,11 @@ function renderDelivery(
   sink: string,
   result: FanoutResults[string],
   returnTo: string,
+  held: boolean,
 ): string {
-  const status = result.status ?? (result.ok ? 'delivered' : 'failed')
+  const status = held && result.status === 'pending' ? 'held' : result.status ?? (result.ok ? 'delivered' : 'failed')
   const tone = result.resolvedAt ? 'neutral' : deliveryTone(status)
-  const retryable = !result.resolvedAt && (status === 'exhausted' || status === 'failed')
+  const retryable = !held && !result.resolvedAt && (status === 'exhausted' || status === 'failed')
   const action = `/admin/events/${encodeURIComponent(eventId)}/deliveries/${encodeURIComponent(sink)}/retry?return_to=${encodeURIComponent(returnTo)}`
   const retry = retryable
     ? `<form class="retry" method="post" action="${escapeHtml(action)}"><button class="retry-button" type="submit">Retry</button></form>`
@@ -305,6 +310,18 @@ function renderDelivery(
   </div>`
 }
 
+function renderPayload(row: Row): string {
+  if (!row.ingress_due_at) {
+    return `<a class="raw-link" href="/admin/events/${encodeURIComponent(row.id)}/raw" target="_blank" rel="noopener noreferrer">View raw <span aria-hidden="true">&#8599;</span></a>`
+  }
+  const due = formatTimestamp(row.ingress_due_at)
+  return `<div class="storage-hold">
+    <strong>Awaiting storage</strong>
+    <span>${row.ingress_attempts} scheduled ${row.ingress_attempts === 1 ? 'attempt' : 'attempts'}</span>
+    <span>Eligible for retry <time datetime="${escapeHtml(row.ingress_due_at)}">${escapeHtml(due.date)} ${escapeHtml(due.time)}</time></span>
+  </div>`
+}
+
 function renderRow(row: Row, returnTo: string): string {
   let fanout: FanoutResults = {}
   try {
@@ -315,7 +332,7 @@ function renderRow(row: Row, returnTo: string): string {
   } catch {}
   fanout = { ...fanout, ...row.delivery_results }
   const fanoutCells = Object.entries(fanout)
-    .map(([sink, result]) => renderDelivery(row.id, sink, result, returnTo))
+    .map(([sink, result]) => renderDelivery(row.id, sink, result, returnTo, row.ingress_due_at !== null))
     .join('')
   const safe = row.url ? safeHref(row.url) : null
   const titleCell = safe
@@ -349,7 +366,7 @@ function renderRow(row: Row, returnTo: string): string {
     </td>
     <td data-label="Severity">${severity}</td>
     <td data-label="Delivery"><div class="delivery-list">${fanoutCells || '<span class="muted">No sinks</span>'}</div></td>
-    <td data-label="Payload"><a class="raw-link" href="/admin/events/${encodeURIComponent(row.id)}/raw" target="_blank" rel="noopener noreferrer">View raw <span aria-hidden="true">&#8599;</span></a></td>
+    <td data-label="Payload">${renderPayload(row)}</td>
   </tr>`
 }
 
@@ -426,6 +443,7 @@ function renderPage(result: EventPage, f: Filters): string {
       <nav class="quick-views" aria-label="Delivery views">
         ${renderQuickView(f, undefined, 'All events')}
         ${renderQuickView(f, 'attention', 'Needs attention')}
+        ${renderQuickView(f, 'recovery', 'Awaiting storage')}
         ${renderQuickView(f, 'active', 'In progress')}
         ${renderQuickView(f, 'delivered', 'Fully handled')}
       </nav>
@@ -461,6 +479,7 @@ function renderPage(result: EventPage, f: Filters): string {
           <select name="delivery">
             <option value="">Any state</option>
             <option value="attention"${f.delivery === 'attention' ? ' selected' : ''}>Needs attention</option>
+            <option value="recovery"${f.delivery === 'recovery' ? ' selected' : ''}>Awaiting storage</option>
             <option value="active"${f.delivery === 'active' ? ' selected' : ''}>In progress</option>
             <option value="delivered"${f.delivery === 'delivered' ? ' selected' : ''}>Fully handled</option>
           </select>
@@ -518,6 +537,7 @@ export function adminHtmlResponse(body: string, status = 200): Response {
 }
 
 interface RawRow {
+  ingress_due_at: string | null
   received_at: string
   r2_key: string
 }
@@ -526,15 +546,25 @@ export async function handleAdminRaw(req: Request, env: Env, eventId: string): P
   if (!(await ensureAuthorized(req, env))) return new Response('forbidden', { status: 403 })
 
   const row = await env.EVENTS_DB.prepare(
-    'SELECT received_at, r2_key FROM events WHERE id = ?',
+    'SELECT received_at, r2_key, ingress_due_at FROM events WHERE id = ?',
   )
     .bind(eventId)
     .first<RawRow>()
   if (!row) return new Response('not found', { status: 404 })
 
+  if (row.ingress_due_at) {
+    const next = Math.ceil((Date.parse(row.ingress_due_at) - Date.now()) / 1000)
+    const sweepSeconds = 5 * 60
+    return Response.json({ reason: 'awaiting-storage' }, {
+      status: 503,
+      headers: { 'cache-control': 'no-store', 'retry-after': String(next > 0 ? next : sweepSeconds) },
+    })
+  }
+
   const obj = await env.EVENTS_RAW.get(row.r2_key)
   if (obj) {
     const headers = new Headers()
+    headers.set('cache-control', 'no-store')
     headers.set('content-type', obj.httpMetadata?.contentType ?? 'application/octet-stream')
     headers.set('x-content-type-options', 'nosniff')
     headers.set('content-security-policy', "default-src 'none'; frame-ancestors 'none'")
