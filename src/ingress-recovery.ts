@@ -96,7 +96,9 @@ export async function recoverIngress(env: Env, now = Date.now()) {
       } catch (error) {
         result.deferred++
         const stage = error instanceof IngressFailure ? error.stage : 'd1-event'
-        await recordOperationalSignal(env, { ...signalFor(row), stage })
+        await recordOperationalSignal(env, {
+          ...signalFor(row), stage, attemptedAt: new Date(started).toISOString(),
+        })
       }
     }
     result.missing = await checkLegacyIngress(env, now)

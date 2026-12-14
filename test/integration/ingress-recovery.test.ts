@@ -115,6 +115,24 @@ describe('durable ingress', () => {
     expect(await states()).toHaveLength(2)
   })
 
+  it('keeps a late R2 failure from reopening a duplicate already recovered by another invocation', async () => {
+    const first = runtime()
+    const second = runtime()
+    const overlapping = {
+      ...first,
+      EVENTS_RAW: {
+        async put(key: string) {
+          if (key.endsWith('.json')) await send(second)
+          throw Object.assign(new Error('timeout'), { status: 403 })
+        },
+      } as unknown as R2Bucket,
+    }
+    await expect(send(overlapping)).rejects.toMatchObject({ stage: 'r2' })
+    expect(second.messages).toHaveLength(1)
+    expect(await storedBytes()).toBe(0)
+    expect(await signal()).toBeNull()
+  })
+
   it('prevents a colliding ID on another subscription from resuming the first event', async () => {
     await expect(send(runtime('both'))).rejects.toMatchObject({ stage: 'r2' })
     const ready = runtime()

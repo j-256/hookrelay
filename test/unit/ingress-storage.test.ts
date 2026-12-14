@@ -30,6 +30,28 @@ describe('ingress storage', () => {
     expect(Date.now() - start).toBeLessThan(8_000)
   })
 
+  it('keeps a final retry inside the window when slow failures consume the backoff budget', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    const start = Date.now()
+    const attempts: number[] = []
+    const put = vi.fn(async (key: string) => {
+      if (key === payload.keys.raw) {
+        attempts.push(Date.now() - start)
+        if (Date.now() - start < 6_043) {
+          await new Promise(resolve => setTimeout(resolve, 200))
+          throw Object.assign(new Error('slow write'), { status: 500 })
+        }
+      }
+      return {} as R2Object
+    })
+    const writes = writePayloads({ put } as unknown as R2Bucket, payload).catch(error => error)
+    await vi.runAllTimersAsync()
+    expect(await writes).toBe(6)
+    expect(attempts.at(-1)).toBeGreaterThanOrEqual(6_043)
+    expect(attempts.at(-1)).toBeLessThan(8_000)
+  })
+
   it('stops retrying a persistent failure and discards provider exception text', async () => {
     vi.useFakeTimers()
     const put = vi.fn(async () => { throw new Error('private-data') })

@@ -63,6 +63,7 @@ export async function ingestEvent(
     await recordOperationalSignal(env, {
       code: 'ingress-persistence-rejected',
       stage: failure.stage,
+      ...(!persisted ? { attemptedAt: new Date(started).toISOString() } : {}),
       source: event.source,
       subName: subscription.name,
       eventId,
