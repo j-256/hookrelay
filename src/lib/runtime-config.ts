@@ -1,3 +1,4 @@
+export const WATCHDOG_PATH = '/api/watchdog/status'
 export const OPERATIONS_CONFIG_KEY = 'config:operations'
 export const RETENTION_CONFIG_KEY = 'config:retention'
 export const OPERATIONS_FALLBACK_PREFIX = 'ops-fallback:'

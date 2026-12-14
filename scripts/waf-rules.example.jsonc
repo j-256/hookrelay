@@ -1,4 +1,4 @@
-// hookrelay WAF custom rules. Copy and edit per zone, or use as-is for the canonical setup.
+// Hookrelay WAF custom rules for a dedicated zone. Review host conditions before use
 //
 // PURPOSE: keep scanner / background-noise traffic off the Worker. A request blocked here
 // terminates at Cloudflare's edge and never invokes the Worker, so it does NOT count against
@@ -6,10 +6,10 @@
 // merely 404s DOES count -- so edge-blocking junk is a real cost saving, not just hygiene.
 //
 // STRATEGY: default-deny. Legitimate traffic on a hookrelay hostname is /hook/* (inbound
-// webhooks), /admin plus /admin/* (the operator, gated separately by Cloudflare Access), and
-// /cdn-cgi/* (Cloudflare's own reserved path -- Access serves its login and callback flow). Block
-// everything else. This uses starts_with (allowed on all plans) rather than the regex
-// `matches` operator (Business/Enterprise only), so it deploys on the Free plan
+// webhooks), /admin plus /admin/* (the operator, gated separately by Cloudflare Access),
+// GET /api/watchdog/status (the independent observer, authenticated by the Worker) and
+// /cdn-cgi/* (Cloudflare's own Access login and callback flow)
+// This example assumes a dedicated zone. Preserve host scoping in shared rules
 //
 // IMPORTANT: /cdn-cgi/ MUST be allowed. Cloudflare Access completes its login at
 // /cdn-cgi/access/authorized on your hostname; if the WAF blocks that path, the Access flow
@@ -27,7 +27,7 @@
   "rules": [
     {
       "description": "[hookrelay] edge-block non-hook, non-admin paths",
-      "expression": "(not starts_with(http.request.uri.path, \"/hook/\")) and (http.request.uri.path ne \"/admin\") and (not starts_with(http.request.uri.path, \"/admin/\")) and (not starts_with(http.request.uri.path, \"/cdn-cgi/\"))",
+      "expression": "(not starts_with(http.request.uri.path, \"/hook/\")) and (http.request.uri.path ne \"/admin\") and (not starts_with(http.request.uri.path, \"/admin/\")) and (not starts_with(http.request.uri.path, \"/cdn-cgi/\")) and not (http.request.method eq \"GET\" and http.request.uri.path eq \"/api/watchdog/status\")",
       "action": "block"
     }
     // /admin and /admin/* are allowed through the WAF and gated by Cloudflare Access at the

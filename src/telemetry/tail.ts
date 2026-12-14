@@ -1,6 +1,7 @@
 import {
   INGRESS_FAILURES, INGRESS_LOG, INLINE_ATTEMPTS, LEGACY_BATCH, RECOVERY_BATCH,
 } from '../ingress-diagnostics'
+import { WATCHDOG_PATH } from '../lib/runtime-config'
 
 export const TELEMETRY_LIMITS = Object.freeze({
   BATCH_EVENTS: 100,
@@ -16,7 +17,7 @@ const VERSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 const MANAGEMENT_PATH = '/admin/api/v1'
 const KEY_VERIFICATION_PATH = '/management/github-app-key-verification'
 type Handler = 'fetch' | 'queue' | 'scheduled' | 'email' | 'alarm' | 'rpc' | 'tail' | 'unknown'
-type Route = 'hook' | 'admin' | 'management' | 'github_app_key_verification' | 'other'
+type Route = 'hook' | 'admin' | 'management' | 'github_app_key_verification' | 'watchdog' | 'other'
 type RecordValue = Record<string, unknown>
 
 function record(value: unknown): RecordValue | null {
@@ -36,6 +37,7 @@ function routeCategory(value: unknown): Route {
   try {
     const path = new URL(value).pathname
     if (path.startsWith('/hook/')) return 'hook'
+    if (path === WATCHDOG_PATH) return 'watchdog'
     if (path === MANAGEMENT_PATH) return 'management'
     if (path === KEY_VERIFICATION_PATH) return 'github_app_key_verification'
     if (path === '/admin' || path.startsWith('/admin/')) return 'admin'

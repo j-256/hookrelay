@@ -546,19 +546,22 @@ describe('validateRoutes', () => {
     expect(issues.join('\n')).toMatch(/duplicate sub slugHash/)
   })
 
-  it('reserves the recovery key for encrypted payloads', () => {
-    expect(() => parseRoutes(ROUTES.replace('HMAC_GH', 'INGRESS_RECOVERY_KEYS'))).toThrow()
+  it.each([
+    ['INGRESS_RECOVERY_KEYS', 'ingress recovery key'],
+    ['HOOKRELAY_STATUS_TOKEN', 'watchdog token'],
+  ])('reserves %s for Worker-only use', (name, purpose) => {
+    expect(() => parseRoutes(ROUTES.replace('HMAC_GH', name))).toThrow()
     const routes = parseRoutes(ROUTES)
     const issues = validateRoutes({
       ...routes,
-      sinks: [{ name: 'phone', type: 'discord', urlEnv: 'INGRESS_RECOVERY_KEYS' }],
+      sinks: [{ name: 'phone', type: 'discord', urlEnv: name }],
     }, {
       knownSources: new Set(['github', 'statuspage']),
       knownSinkTypes: new Set(['discord']),
       sinkSchemas: {},
-      secretsAvailable: new Set(['HMAC_GH', 'INGRESS_RECOVERY_KEYS']),
+      secretsAvailable: new Set(['HMAC_GH', name]),
     })
-    expect(issues.join(' ')).toContain('cannot use the ingress recovery key')
+    expect(issues.join(' ')).toContain('cannot use the ' + purpose)
   })
 
   it('reports duplicate event type filter patterns', () => {

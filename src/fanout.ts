@@ -10,10 +10,14 @@ interface SinkConfig {
   [k: string]: unknown
 }
 
+// Escalate a rejected request immediately while keeping transport and rate-limit retries
+const PERMANENT_REJECTIONS = new Set([400, 401, 403, 404, 405, 410, 413, 415, 422])
+
 export interface DispatchResult {
   ok: boolean
   errMsg?: string
   retryAfterSeconds?: number
+  permanent?: boolean
 }
 
 export async function dispatchSink(
@@ -72,6 +76,7 @@ export async function dispatchSink(
     const msg = err instanceof Error ? err.message : String(err)
     return {
       ok: false,
+      ...(err instanceof HttpError && PERMANENT_REJECTIONS.has(err.status) ? { permanent: true } : {}),
       errMsg: cfg.custody ? 'destination delivery failed' : msg,
       retryAfterSeconds: err instanceof HttpError ? err.retryAfterSeconds : undefined,
     }
