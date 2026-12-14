@@ -58,6 +58,9 @@ it('shares observed manual-token cooldown across descriptors that use the same c
     mode: 'token',
     tokenSecretName: 'GITHUB_MANUAL_A',
   })
+  expect(githubAuthDescriptorSchema.safeParse({
+    ...first, tokenSecretName: 'INGRESS_RECOVERY_KEYS',
+  }).success).toBe(false)
   const second = githubAuthDescriptorSchema.parse({
     ...first,
     id: 'other-descriptor',

@@ -249,6 +249,17 @@ export async function importOperationalFallbacks(env: Env): Promise<number> {
       const fallback = parseFallback(await env.SUBS.get(key.name))
       if (!fallback) continue
       const { version: _version, observedAt, ...input } = fallback
+      if (input.code === 'ingress-persistence-rejected' && input.eventId && input.stage !== 'event-conflict') {
+        // A successful replay or operator acknowledgement can precede a delayed fallback
+        const handled = await env.EVENTS_DB.prepare(
+          `SELECT 1 FROM events WHERE id = ? AND sub_name = ? AND ingress_completed_at >= ?
+           UNION ALL SELECT 1 FROM operational_signals WHERE fingerprint = ? AND resolved_at >= ? LIMIT 1`,
+        ).bind(input.eventId, input.subName ?? null, observedAt, await operationalSignalFingerprint(input), observedAt).first()
+        if (handled) {
+          await env.SUBS.delete(key.name)
+          continue
+        }
+      }
       await upsertSignal(env, input, observedAt)
       await env.SUBS.delete(key.name)
       imported += 1
@@ -324,6 +335,7 @@ export async function recordStaleDeliveries(
     `SELECT deliveries.event_id, deliveries.sink_name, events.source, events.sub_name
      FROM deliveries JOIN events ON events.id = deliveries.event_id
      WHERE deliveries.status IN ('pending', 'queued', 'processing', 'retrying')
+       AND events.ingress_due_at IS NULL
        AND deliveries.updated_at <= ?
      ORDER BY deliveries.updated_at ASC LIMIT ?`,
   )

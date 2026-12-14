@@ -62,20 +62,22 @@ Steps:
    ```sh
    npx wrangler d1 migrations apply hookrelay-events --remote
    ```
-4. Set the Cloudflare Access values as Wrangler **secrets** (they identify your Zero Trust org, so they are kept out of source):
+4. Follow [ingress recovery setup](docs/ingress-recovery.md#set-up-recovery) to create and protect an independent recovery key. Install the recovery key and Cloudflare Access values as Wrangler **secrets**.
    ```sh
+   npx wrangler secret put INGRESS_RECOVERY_KEYS
    npx wrangler secret put CF_ACCESS_TEAM_DOMAIN
    npx wrangler secret put CF_ACCESS_AUD
    ```
    - `CF_ACCESS_TEAM_DOMAIN`: your Zero Trust team subdomain -- the part before `.cloudflareaccess.com`. Find it in the Zero Trust dashboard under Settings, or run `npx wrangler access` (note: it may not match your org name -- e.g. an org named `my-org` can have the team domain `myorg`)
    - `CF_ACCESS_AUD`: the AUD tag from your CF Access application configured for `/admin/*`
-   - For local `wrangler dev`, put both in a `.dev.vars` file (gitignored) instead.
+   - For local `wrangler dev`, use separate development values in an ignored, owner-only `.dev.vars` file.
 5. Initialize the local routing config:
    ```sh
    cp routes.example.jsonc routes.jsonc
    ```
 6. Deploy the Worker:
    ```sh
+   pnpm deploy:check
    npx wrangler deploy
    ```
    Then in the Cloudflare dashboard, attach the Worker to a custom domain (`hooks.example.com`). The route is managed in the dashboard rather than in `wrangler.jsonc`, so no hostname is committed to source (`workers_dev` is `false` to keep the Worker off `*.workers.dev`).
@@ -147,6 +149,7 @@ Set with `npx wrangler secret put <NAME>`. Wrangler lists their names but does n
 
 | Secret | What it is |
 | --- | --- |
+| `INGRESS_RECOVERY_KEYS` | Required Worker secret for [encrypted payload recovery and rotation](docs/ingress-recovery.md). Use independent 32-byte random keys encoded as padded base64. |
 | `CF_ACCESS_TEAM_DOMAIN` | Your Zero Trust team subdomain (the part before `.cloudflareaccess.com`). Identifies your org, so it is a secret rather than a committed var. |
 | `CF_ACCESS_AUD` | The AUD tag of the Access application protecting `/admin/*`. |
 | `HMAC_<label>` | Per-subscription HMAC key for signed senders, such as GitHub or structured CloudEvents. The name is your choice; it is referenced by `auth.secretEnv` in `routes.jsonc`. |
@@ -154,7 +157,7 @@ Set with `npx wrangler secret put <NAME>`. Wrangler lists their names but does n
 | `SINK_<name>_URL` | A sink credential, such as a Discord webhook URL. Referenced by the sink's `urlEnv` in `routes.jsonc`. |
 | `SINK_<name>_SIGNING_SECRET` | HMAC key used to sign the exact body sent by a generic webhook sink. Referenced by `signingSecretEnv` in `routes.jsonc`. |
 
-The names are a convention, not a requirement – whatever you put in `routes.jsonc` (`auth.secretEnv`, a sink's `tokenEnv` or `urlEnv`) must match a secret name you have set. `pnpm sync` validates that every referenced secret exists before it writes anything.
+The sender and sink names are a convention – whatever you put in `routes.jsonc` (`auth.secretEnv`, a sink's `tokenEnv` or `urlEnv`) must match a secret name you have set. `pnpm sync` validates that every referenced secret exists before it writes anything.
 
 ### 4. Provider configuration via `routes.jsonc` – reconciled with `pnpm sync`
 
@@ -362,7 +365,7 @@ pnpm sub:add service-status email --email-base relay@mail.example.com \
 
 If the identity is not documented, omit the allowlist. `View raw` in `/admin/events` exposes the original headers when troubleshooting, while the normalized R2 object records the envelope sender. Add filters only after confirming every legitimate identity, then preview with `pnpm sync --put-sub <name>` and add `-y` to apply that explicit local policy. The allowlist is a noise filter, not cryptographic authentication: the documented [Email Worker message interface](https://developers.cloudflare.com/email-service/api/route-emails/email-handler/) exposes envelope fields, headers, and raw MIME, but no verified SPF or DKIM result.
 
-Treat each generated address as a bearer route. Cloudflare preserves the full plus address in Email Routing activity logs, and Hookrelay's protected raw MIME contains the recipient plus any confirmation or unsubscribe links. Hookrelay does not copy the route token into D1, normalized R2 objects, queue messages, or its own logs. Unselected email targets remain only in protected raw MIME; one explicitly labeled primary target or the public fallback may enter normalized storage and sinks. Restrict access to the Cloudflare account, R2 bucket, admin page, and destination sink accordingly.
+Treat each generated address as a bearer route. Cloudflare preserves the full plus address in Email Routing activity logs, and Hookrelay's protected raw MIME contains the recipient plus any confirmation or unsubscribe links. The temporary D1 recovery copy of raw MIME is encrypted with a separate Worker secret. The route token stays out of plaintext D1 fields, normalized R2 objects, queue messages and logs. Unselected email targets remain only in protected raw MIME; one explicitly labeled primary target or the public fallback may enter normalized storage and sinks. Restrict access to the Cloudflare account, R2 bucket, admin page, and destination sink accordingly.
 
 ### Updating GitHub event profiles
 
@@ -423,7 +426,7 @@ Statuspage incident and scheduled-maintenance updates use the same `statuspage` 
 
 ## Durable delivery
 
-The webhook request writes the event to D1 and R2 and creates one D1 delivery decision per configured sink before returning `200`. Allowed destinations start as `pending`; policy-rejected destinations are terminal `filtered` rows and are never queued. Hookrelay publishes a compact queue message containing only the event ID, sink name, and delivery generation for each pending destination, and the consumer reloads the normalized event from R2. A failure in one sink never resends a sink that already succeeded or re-evaluates a settled filtered decision.
+The webhook request atomically stages an encrypted payload and per-sink decisions in D1 before writing to R2. A `200` requires both objects and release of the delivery hold. A failed request can still have recoverable work. See [ingress recovery](docs/ingress-recovery.md) for incident response, key custody, retention and Free-plan capacity. Allowed destinations start as `pending`; policy-rejected destinations are terminal `filtered` rows and are never queued. Hookrelay publishes a compact queue message containing only the event ID, sink name, and delivery generation for each pending destination, and the consumer reloads the normalized event from R2. A failure in one sink never resends a sink that already succeeded or re-evaluates a settled filtered decision.
 
 The primary queue retries failures with bounded exponential backoff and honors a valid HTTP `Retry-After` delay. After automatic retries are exhausted, Cloudflare moves the message to `hookrelay-delivery-dlq`, whose consumer marks the D1 row `exhausted`. That final D1 update also retries for the queue's retention window if D1 is unavailable. The Access-protected admin page exposes a retry button for that sink only.
 
@@ -470,7 +473,7 @@ pnpm sync
 
 Every retention phase first requires the selected provider retention value to match `routes.jsonc`; it refuses before any R2 request when provider synchronization is incomplete. `plan` otherwise performs only a lifecycle GET. `apply` asks before its production PUT unless `-y` is supplied, preserves every unrelated lifecycle rule value-for-value, and adds, replaces, or removes only the stable `hookrelay-events-retention` rule. With `r2Days` configured, `verify` requires that rule to be enabled, scoped to `events/`, age-based, and exactly equal to the configured lifetime. Without `r2Days`, it requires the managed rule to be absent. Cloudflare applies lifecycle expiration asynchronously, so an applied rule does not imply that every older object disappears immediately.
 
-After retention configuration reaches the selected runtime authority, scheduled maintenance claims at most one D1 pruning pass per day. Each pass selects a bounded oldest-first event batch, deletes those events, relies on the event foreign key to cascade delivery rows, and records the last successful cutoff and event count in `maintenance_state`. A failed pass creates the same fixed-code signal or KV fallback used by operational health.
+After retention configuration reaches the selected runtime authority, scheduled maintenance claims at most one D1 pruning pass per day. Each pass skips staged payloads and active deliveries, selects a bounded oldest-first batch of eligible events, deletes those events, relies on the event foreign key to cascade delivery rows, and records the last successful cutoff and event count in `maintenance_state`. A failed pass creates the same fixed-code signal or KV fallback used by operational health.
 
 The admin raw endpoint reports `410 expired` only when a missing object's event is older than configured `r2Days`. If R2 retention is omitted or runtime configuration cannot be read, a missing object remains a `502` storage failure rather than being assumed expired.
 

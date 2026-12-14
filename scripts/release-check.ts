@@ -5,12 +5,15 @@ import { parse as parseJsonc, type ParseError } from 'jsonc-parser'
 import { z } from 'zod'
 import type { ConfigurationStatement } from '../src/configuration/authority'
 import { createOperatorConfigurationQuery } from './configuration-client'
+import { RECOVERY_SECRET } from '../src/lib/secret'
+import { runProcess } from './setup'
 import { requireSafeTelemetryPolicy } from './telemetry-policy'
 
 const WRANGLER_CONFIG_PATH = 'wrangler.jsonc'
 const EVENTS_DATABASE_BINDING = 'EVENTS_DB'
 const DEFAULT_MIGRATIONS_DIRECTORY = './migrations'
 const DEFAULT_MIGRATIONS_TABLE = 'd1_migrations'
+const RECOVERY_MIGRATION = '0020_ingress_recovery.sql'
 const MIGRATION_FILE_SUFFIX = '.sql'
 const APPLY_MIGRATIONS_COMMAND = 'pnpm exec wrangler d1 migrations apply EVENTS_DB --remote'
 
@@ -34,6 +37,7 @@ export interface ReleaseCheckDependencies {
   readConfig(path: string): Promise<string>
   listMigrations(directory: string): Promise<string[]>
   query(databaseId: string, statement: ConfigurationStatement): Promise<unknown[]>
+  hasRecoverySecret?(worker: string): Promise<boolean>
   log(message: string): void
 }
 
@@ -44,6 +48,17 @@ const DEFAULT_DEPENDENCIES: ReleaseCheckDependencies = {
     .map((entry) => entry.name)
     .sort(),
   query: async (databaseId, statement) => createOperatorConfigurationQuery(databaseId)(statement),
+  async hasRecoverySecret(worker) {
+    try {
+      const output = await runProcess('pnpm', ['exec', 'wrangler', 'secret', 'list', '--name', worker], {
+        privateInput: true, captureStdout: true, timeoutMs: 30_000, maxOutputBytes: 1024 * 1024,
+      })
+      const names = z.array(z.object({ name: z.string(), type: z.string() })).parse(JSON.parse(output))
+      return names.some(entry => entry.name === RECOVERY_SECRET && entry.type === 'secret_text')
+    } catch {
+      throw new Error('Unable to verify the selected Worker secret inventory')
+    }
+  },
   log: console.log,
 }
 
@@ -99,23 +114,34 @@ export async function checkProductionMigrations(
   dependencies: ReleaseCheckDependencies = DEFAULT_DEPENDENCIES,
   configPath = WRANGLER_CONFIG_PATH,
 ): Promise<void> {
-  const config = parseReleaseMigrationConfig(await dependencies.readConfig(configPath), configPath)
+  const source = await dependencies.readConfig(configPath)
+  const config = parseReleaseMigrationConfig(source, configPath)
   const local = await dependencies.listMigrations(config.migrationsDirectory)
   const rows = await dependencies.query(config.databaseId, migrationLedgerStatement(config.migrationsTable))
   const applied = appliedMigrationSchema.safeParse(rows)
   if (!applied.success) throw new Error('Production D1 returned an invalid migration ledger')
   requireCurrentProductionMigrations(local, applied.data.map((row) => row.name))
+  if (local.includes(RECOVERY_MIGRATION)) {
+    const worker = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/).safeParse(parseJsonc(source).name)
+    if (!worker.success || !dependencies.hasRecoverySecret) throw new Error('Cannot verify the ingress recovery Worker')
+    if (!await dependencies.hasRecoverySecret(worker.data)) {
+      throw new Error(`Missing required Worker secret ${RECOVERY_SECRET}. Follow the ingress recovery setup before deployment.`)
+    }
+    dependencies.log('Ingress recovery secret is present on the selected Worker')
+  }
   dependencies.log(`Production D1 migrations are current (${local.length} applied)`)
 }
 
 const HELP = `Usage: pnpm deploy:check [-c, --config <wrangler.jsonc>]
 
-Read-only production D1 migration preflight (Node.js 22)
+Read-only production D1 migration and ingress recovery preflight (Node.js 22)
   -c, --config  Target Wrangler configuration; defaults to wrangler.jsonc
   -h, --help    Show help without reading configuration or contacting Cloudflare
 
 Requires CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN with D1 Read access
 The configuration must identify EVENTS_DB and its migration directory/table
+Ingress recovery also needs a Worker name, pnpm, Wrangler and Workers Scripts Read
+Only the existence of the INGRESS_RECOVERY_KEYS secret is checked
 Exit status: 0 success, 1 preflight failed, 2 invalid arguments
 `
 

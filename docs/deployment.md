@@ -41,6 +41,8 @@ GitHub write access is required to dispatch the workflow. A dispatch from anothe
 
 ## Apply migrations before deployment
 
+For versions with encrypted intake, follow [ingress recovery setup](ingress-recovery.md#set-up-recovery). The selected Worker's `INGRESS_RECOVERY_KEYS` secret must be installed before deploying dependent code. The deployment check inspects secret names with Workers Scripts Read access after verifying the ledger. Keep the original keys and drain held events before rolling back to a version that can publish pending deliveries without the storage check.
+
 The workflow checks the selected revision's D1 migration files against the production ledger before deploying. It fails closed on missing credentials, unreadable or inconsistent ledgers, pending migrations, or production migrations absent from the selected revision. It never applies migrations automatically.
 
 Review the selected revision's upgrade instructions, preserve any required private backups, and apply its migrations explicitly from a checkout with that revision's instance configuration:
