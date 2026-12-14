@@ -110,10 +110,7 @@ export function requireCurrentProductionMigrations(local: readonly string[], app
   }
 }
 
-export async function checkProductionMigrations(
-  dependencies: ReleaseCheckDependencies = DEFAULT_DEPENDENCIES,
-  configPath = WRANGLER_CONFIG_PATH,
-): Promise<void> {
+async function verifyMigrationLedger(dependencies: ReleaseCheckDependencies, configPath: string) {
   const source = await dependencies.readConfig(configPath)
   const config = parseReleaseMigrationConfig(source, configPath)
   const local = await dependencies.listMigrations(config.migrationsDirectory)
@@ -121,6 +118,22 @@ export async function checkProductionMigrations(
   const applied = appliedMigrationSchema.safeParse(rows)
   if (!applied.success) throw new Error('Production D1 returned an invalid migration ledger')
   requireCurrentProductionMigrations(local, applied.data.map((row) => row.name))
+  dependencies.log(`Production D1 migrations are current (${local.length} applied)`)
+  return { source, local }
+}
+
+export async function checkProductionMigrations(
+  dependencies: ReleaseCheckDependencies = DEFAULT_DEPENDENCIES,
+  configPath = WRANGLER_CONFIG_PATH,
+): Promise<void> {
+  await verifyMigrationLedger(dependencies, configPath)
+}
+
+export async function checkWorkerDeployment(
+  dependencies: ReleaseCheckDependencies = DEFAULT_DEPENDENCIES,
+  configPath = WRANGLER_CONFIG_PATH,
+): Promise<void> {
+  const { source, local } = await verifyMigrationLedger(dependencies, configPath)
   if (local.includes(RECOVERY_MIGRATION)) {
     const worker = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/).safeParse(parseJsonc(source).name)
     if (!worker.success || !dependencies.hasRecoverySecret) throw new Error('Cannot verify the ingress recovery Worker')
@@ -129,7 +142,6 @@ export async function checkProductionMigrations(
     }
     dependencies.log('Ingress recovery secret is present on the selected Worker')
   }
-  dependencies.log(`Production D1 migrations are current (${local.length} applied)`)
 }
 
 const HELP = `Usage: pnpm deploy:check [-c, --config <wrangler.jsonc>]
@@ -159,7 +171,7 @@ if (import.meta.main) {
   try { options = parseReleaseCheckArguments(process.argv.slice(2)) }
   catch { process.stderr.write(HELP); process.exitCode = 2 }
   if (options?.help) process.stdout.write(HELP)
-  else if (options) checkProductionMigrations(DEFAULT_DEPENDENCIES, options.config).catch((error) => {
+  else if (options) checkWorkerDeployment(DEFAULT_DEPENDENCIES, options.config).catch((error) => {
     console.error(`Deployment blocked: ${error instanceof Error ? error.message : error}`)
     process.exitCode = 1
   })
