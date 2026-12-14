@@ -2,6 +2,7 @@ import { applyD1Migrations, env } from 'cloudflare:test'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import worker, { type Env } from '../../src/index'
 import { enqueuePendingDeliveries, redriveDelivery } from '../../src/delivery'
+import { RECOVERY_CAPACITY_BYTES } from '../../src/ingress-crypto'
 import { recoverIngress } from '../../src/ingress-recovery'
 import { ingestEvent } from '../../src/ingest'
 import { importOperationalFallbacks, recordOperationalSignal } from '../../src/operations'
@@ -161,12 +162,12 @@ describe('durable ingress', () => {
   })
 
   it('rolls back the complete intake transaction when the staging budget is full', async () => {
-    await db.prepare('UPDATE ingress_capacity SET bytes = 134217728').run()
+    await db.prepare('UPDATE ingress_capacity SET bytes = ?').bind(RECOVERY_CAPACITY_BYTES).run()
     try {
       await expect(send(runtime())).rejects.toMatchObject({ stage: 'd1-capacity' })
       expect(await db.prepare('SELECT id FROM events').first()).toBeNull()
       expect(await states()).toEqual([])
-      expect(await storedBytes()).toBe(134217728)
+      expect(await storedBytes()).toBe(RECOVERY_CAPACITY_BYTES)
     } finally {
       await db.prepare('UPDATE ingress_capacity SET bytes = 0').run()
     }

@@ -46,6 +46,24 @@ describe('GET /admin/events/{id}/raw', () => {
     expect(await res.text()).toBe('{"hi":"there"}')
   })
 
+  it('returns a temporary hold even when one object exists or retention would indicate expiry', async () => {
+    const key = 'events/fixture/held.raw'
+    await env.EVENTS_RAW.put(key, 'partial')
+    await insertRow('fixture:held', '2000-01-01T00:00:00Z', key)
+    await env.SUBS.put(RETENTION_CONFIG_KEY, JSON.stringify({ r2Days: 1 }))
+    await env.EVENTS_DB.prepare('UPDATE events SET ingress_due_at = ?').bind(new Date().toISOString()).run()
+    const req = new Request('https://hooks.example.com/admin/events/fixture%3Aheld/raw')
+    const res = await worker.fetch(req, env, ctx)
+    expect(res.status).toBe(503)
+    expect(res.headers.get('cache-control')).toBe('no-store')
+    expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0)
+    expect(await res.json()).toEqual({ reason: 'awaiting-storage' })
+    await env.EVENTS_DB.prepare('UPDATE events SET ingress_due_at = NULL').run()
+    const released = await worker.fetch(req, env, ctx)
+    expect(released.headers.get('cache-control')).toBe('no-store')
+    expect(await released.text()).toBe('partial')
+  })
+
   it('returns 404 when the event is unknown', async () => {
     const res = await worker.fetch(
       new Request('https://hooks.example.com/admin/events/missing/raw'),

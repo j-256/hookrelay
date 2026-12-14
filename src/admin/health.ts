@@ -1,4 +1,5 @@
 import type { Env } from '../index'
+import { hasRecoveryKey, RECOVERY_CAPACITY_BYTES } from '../ingress-crypto'
 import { readRuntimeConfiguration } from '../configuration/authority'
 import {
   OPERATIONS_CONFIG_KEY,
@@ -48,7 +49,19 @@ interface LastEventRow {
 
 interface LastDeliveryRow {
   sink_name: string
-  last_delivered_at: string
+  last_delivered_at: string | null
+}
+
+const STORAGE_READY = `event_id NOT IN (
+  SELECT id FROM events WHERE ingress_due_at IS NOT NULL AND id IS NOT NULL
+)`
+
+function formatBytes(bytes: number): string {
+  const kib = 1024
+  const mib = kib * kib
+  if (bytes < kib) return `${bytes} B`
+  if (bytes < mib) return `${Number((bytes / kib).toFixed(1))} KiB`
+  return `${Number((bytes / mib).toFixed(1))} MiB`
 }
 
 function optionalCell(value: string | null): string {
@@ -102,6 +115,7 @@ export async function handleAdminHealth(req: Request, env: Env): Promise<Respons
   const [
     totalsResult,
     oldestActive,
+    recovery,
     openSignalResult,
     signalsResult,
     alertsResult,
@@ -117,12 +131,18 @@ export async function handleAdminHealth(req: Request, env: Env): Promise<Respons
          WHEN status IN ('pending', 'queued', 'processing', 'retrying') THEN 'active'
          ELSE status
        END AS state, COUNT(*) AS total
-       FROM deliveries GROUP BY state`,
+       FROM deliveries WHERE ${STORAGE_READY} GROUP BY state`,
     ).all<DeliveryTotalRow>(),
     env.EVENTS_DB.prepare(
       `SELECT MIN(updated_at) AS oldest
-       FROM deliveries WHERE status IN ('pending', 'queued', 'processing', 'retrying')`,
+       FROM deliveries WHERE status IN ('pending', 'queued', 'processing', 'retrying')
+         AND ${STORAGE_READY}`,
     ).first<{ oldest: string | null }>(),
+    env.EVENTS_DB.prepare(
+      `SELECT count(*) AS total, min(received_at) AS oldest,
+              (SELECT bytes FROM ingress_capacity WHERE singleton = 1) AS bytes
+       FROM events WHERE ingress_due_at IS NOT NULL`,
+    ).first<{ total: number; oldest: string | null; bytes: number }>(),
     env.EVENTS_DB.prepare(
       'SELECT COUNT(*) AS total FROM operational_signals WHERE resolved_at IS NULL',
     ).first<{ total: number }>(),
@@ -145,7 +165,10 @@ export async function handleAdminHealth(req: Request, env: Env): Promise<Respons
     ).all<AlertRow>(),
     env.EVENTS_DB.prepare(
       `SELECT sub_name, source, MAX(received_at) AS last_received_at
-       FROM events GROUP BY sub_name, source ORDER BY sub_name`,
+       FROM events
+       WHERE ingress_completed_at IS NOT NULL OR
+         (ingress_due_at IS NULL AND EXISTS (SELECT 1 FROM deliveries WHERE event_id = events.id))
+       GROUP BY sub_name, source ORDER BY sub_name`,
     ).all<LastEventRow>(),
     env.EVENTS_DB.prepare(
       `SELECT sink_name, MAX(delivered_at) AS last_delivered_at
@@ -166,6 +189,8 @@ export async function handleAdminHealth(req: Request, env: Env): Promise<Respons
   const openSignals = Number(openSignalResult?.total ?? 0)
   const eventRows = eventsResult.results ?? []
   const deliveryRows = deliveriesResult.results ?? []
+  const waiting = recovery?.total ?? 0
+  const usage = `${formatBytes(recovery?.bytes ?? 0)} of ${formatBytes(RECOVERY_CAPACITY_BYTES)}`
   const retentionDescription = retention
     ? [
         retention.r2Days ? `R2 raw payloads: ${retention.r2Days} days` : 'R2 raw payloads: unmanaged',
@@ -192,12 +217,14 @@ export async function handleAdminHealth(req: Request, env: Env): Promise<Respons
       <div class="header-actions"><a class="button button-secondary" href="/admin/events">Events</a><a class="button button-secondary" href="/admin/health"><span aria-hidden="true">&#8635;</span> Refresh</a></div>
     </header>
 
-    <section class="health-grid" aria-label="Delivery totals">
+    ${hasRecoveryKey(env) ? '' : '<p role="alert" class="recovery-warning"><strong>Intake paused.</strong> The ingress recovery key is missing or invalid. Restore it before retrying intake.</p>'}
+    <section class="health-grid" aria-label="Intake and delivery totals">
+      <article class="metric-card${waiting ? ' metric-card--waiting' : ''}"><a href="/admin/events?delivery=recovery">Awaiting storage</a><strong>${waiting}</strong><small>${waiting ? `Oldest: ${escapeHtml(ageLabel(recovery?.oldest ?? null))}<br>` : ''}${usage}</small></article>
       <article class="metric-card"><span>Active</span><strong>${totals.get('active') ?? 0}</strong><small>Oldest: ${escapeHtml(ageLabel(oldestActive?.oldest ?? null))}</small></article>
-      <article class="metric-card"><span>Exhausted</span><strong>${totals.get('exhausted') ?? 0}</strong><small>Needs attention; ${totals.get('acknowledged') ?? 0} acknowledged separately</small></article>
+      <article class="metric-card"><span>Exhausted</span><strong>${totals.get('exhausted') ?? 0}</strong><small>${totals.get('acknowledged') ?? 0} acknowledged separately</small></article>
       <article class="metric-card"><span>Delivered</span><strong>${totals.get('delivered') ?? 0}</strong><small>Successful sinks</small></article>
       <article class="metric-card"><span>Filtered</span><strong>${totals.get('filtered') ?? 0}</strong><small>Policy decisions</small></article>
-      <article class="metric-card"><span>Open signals</span><strong>${openSignals}</strong><small>${operations ? `${operations.sinks.length} alert sinks` : 'Alerting not configured'}</small></article>
+      <article class="metric-card"><span>Open signals</span><strong>${openSignals}</strong><small>${operations ? `${operations.sinks.length} alert sink${operations.sinks.length === 1 ? '' : 's'}` : 'Alerting not configured'}</small></article>
     </section>
 
     <section class="table-card health-section">
@@ -217,7 +244,7 @@ export async function handleAdminHealth(req: Request, env: Env): Promise<Respons
       </section>
       <section class="table-card health-section">
         <div class="table-toolbar"><h2 class="table-title">Last successful delivery</h2><p class="result-count">Per sink</p></div>
-        <div class="table-scroll"><table><thead><tr><th>Sink</th><th>Delivered</th></tr></thead><tbody>${deliveryRows.length ? deliveryRows.map((row) => `<tr><td>${escapeHtml(row.sink_name)}</td><td>${escapeHtml(row.last_delivered_at)}</td></tr>`).join('') : '<tr><td class="empty-cell" colspan="2">No successful deliveries.</td></tr>'}</tbody></table></div>
+        <div class="table-scroll"><table><thead><tr><th>Sink</th><th>Delivered</th></tr></thead><tbody>${deliveryRows.length ? deliveryRows.map((row) => `<tr><td>${escapeHtml(row.sink_name)}</td><td>${row.last_delivered_at ? escapeHtml(row.last_delivered_at) : 'Unknown time'}</td></tr>`).join('') : '<tr><td class="empty-cell" colspan="2">No successful deliveries.</td></tr>'}</tbody></table></div>
       </section>
     </div>
 

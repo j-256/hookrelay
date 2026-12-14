@@ -288,7 +288,7 @@ export const ADMIN_STYLES = String.raw`
 
   .health-grid {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 0.8rem;
     margin-bottom: 1.25rem;
   }
@@ -308,6 +308,31 @@ export const ADMIN_STYLES = String.raw`
     min-width: 0;
     flex-direction: column;
     gap: 0.2rem;
+  }
+
+  .metric-card--waiting {
+    border-color: var(--warning);
+  }
+
+  .metric-card--waiting strong,
+  .storage-hold strong {
+    color: var(--warning);
+  }
+
+  .recovery-warning {
+    border: 1px solid var(--danger);
+    border-radius: var(--radius);
+    padding: 0.9rem 1rem;
+    background: var(--danger-soft);
+  }
+
+  .storage-hold {
+    display: grid;
+    gap: 0.2rem;
+    min-width: 9rem;
+    max-width: 13rem;
+    color: var(--text-muted);
+    font-size: 0.8rem;
   }
 
   .metric-card span,
@@ -793,6 +818,10 @@ export const ADMIN_STYLES = String.raw`
   }
 
   @media (max-width: 76rem) {
+    .health-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
     .filters {
       grid-template-columns: repeat(4, minmax(8rem, 1fr));
     }
@@ -816,7 +845,29 @@ export const ADMIN_STYLES = String.raw`
     }
 
     .health-split {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .health-split table {
+      min-width: 0;
+    }
+
+    .event-id {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+
+    .health-section td,
+    .health-section code {
+      overflow-wrap: anywhere;
+    }
+
+    .quick-views {
+      flex-wrap: wrap;
+    }
+
+    .storage-hold {
+      max-width: none;
     }
 
     .table-scroll {
@@ -919,7 +970,19 @@ export const ADMIN_STYLES = String.raw`
       grid-template-columns: 1fr;
     }
 
-    .health-grid,
+    .health-grid {
+      gap: 0.55rem;
+    }
+
+    .metric-card {
+      padding: 0.75rem;
+      font-size: 0.85rem;
+    }
+
+    .metric-card strong {
+      font-size: 1.6rem;
+    }
+
     .result-list {
       grid-template-columns: 1fr;
     }

@@ -46,7 +46,7 @@ function bypassAccess() {
 
 async function insertDelivery(
   eventId: string,
-  status: 'queued' | 'delivered' | 'filtered' | 'exhausted',
+  status: 'pending' | 'queued' | 'delivered' | 'filtered' | 'exhausted',
   sinkName = 'phone',
   lastError: string | null = null,
 ) {
@@ -394,6 +394,56 @@ describe('GET /admin/events', () => {
     expect(html).toContain('A sink delivery exhausted automatic retries')
     expect(html).toContain('R2 raw payloads: 30 days / D1 events: 90 days')
     expect(html).not.toContain('raw-bearer-value')
+  })
+
+  it('separates storage holds from active and handled deliveries without exposing recovery material', async () => {
+    bypassAccess()
+    await insertDelivery('github:d1', 'pending')
+    await env.EVENTS_DB.prepare("UPDATE events SET received_at = '2026-06-06T10:00:00.272Z' WHERE id = 'github:d1'").run()
+    await insertDelivery('github:d2', 'filtered')
+    await insertDelivery('statuspage:s1', 'delivered')
+    const due = '2026-06-06T12:10:00.000Z'
+    await env.EVENTS_DB.prepare(
+      "UPDATE events SET ingress_due_at = ?, ingress_attempts = 2 WHERE source = 'github'",
+    ).bind(due).run()
+    await env.EVENTS_DB.prepare(
+      "INSERT INTO ingress_payloads (event_id, part, ciphertext) VALUES ('github:d1', 0, 'private-ciphertext')",
+    ).run()
+    const get = async (path: string, runtime: Env = env) => {
+      const response = await worker.fetch(new Request('https://hooks.example.com/admin/' + path), runtime, ctx)
+      expect(response.status).toBe(200)
+      return response.text()
+    }
+    const html = await get('health')
+    expect(html).toContain('href="/admin/events?delivery=recovery"')
+    expect(html).toContain('Awaiting storage</a><strong>2</strong>')
+    expect(html).toContain('18 B of 128 MiB')
+    expect(html).toContain('Active</span><strong>0</strong>')
+    expect(html).not.toContain('2026-06-06T11:00:00Z')
+    expect(html).toContain('2026-06-06T12:00:00Z')
+    expect(html).toContain('Unknown time')
+    expect(html).not.toContain('private-ciphertext')
+    expect(html).not.toContain('Intake paused')
+    const broken = await get('health', { ...env, INGRESS_RECOVERY_KEYS: 'malformed-secret' })
+    expect(broken).toContain('Intake paused')
+    expect(broken).not.toContain('malformed-secret')
+
+    const recovery = await get('events?delivery=recovery')
+    expect(recovery).toContain('github:d1')
+    expect(recovery).toContain('github:d2')
+    expect(recovery).not.toContain('statuspage:s1')
+    expect(recovery).toContain('phone: held')
+    expect(recovery).toContain('phone: filtered')
+    expect(recovery).toContain('2 scheduled attempts')
+    expect(recovery).toContain('10:00:00.272 UTC')
+    expect(recovery).toContain('12:10:00 UTC')
+    expect(recovery).not.toContain('View raw')
+    expect(recovery).not.toContain('Retry matching deliveries')
+    expect(recovery).not.toContain('private-ciphertext')
+    expect(await get('events?delivery=active')).not.toContain('github:d1')
+    const delivered = await get('events?delivery=delivered')
+    expect(delivered).not.toContain('github:d2')
+    expect(delivered).toContain('statuspage:s1')
   })
 
   it('previews and retries only exhausted deliveries matching the confirmed filters', async () => {

@@ -10,6 +10,7 @@ const TAG_BYTES = 16
 const HEADER_BYTES = 8
 const CHUNK_CHARACTERS = 512 * 1024
 export const MAX_PARTS = 24
+export const RECOVERY_CAPACITY_BYTES = 128 * 1024 * 1024
 
 export interface IngressIdentity {
   id: string
