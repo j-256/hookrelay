@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { test } from 'node:test'
 
 const load = createRequire(import.meta.resolve('wrangler'))
 const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } = load('miniflare')
-const { transform } = load('esbuild')
+const { build } = load('esbuild')
 
 test('workerd delivers producer failures and successes through the real sanitized Tail handler', { timeout: 15_000 }, async () => {
   const marker = 'synthetic-private-runtime-marker'
-  const code = await transform(await readFile('src/telemetry/tail.ts', 'utf8'), { loader: 'ts', format: 'esm', target: 'es2022' })
+  const { outputFiles } = await build({
+    entryPoints: ['src/telemetry/tail.ts'], bundle: true, write: false, format: 'esm', target: 'es2022',
+  })
   const summaries = []
   let captured
   const complete = new Promise(resolve => { captured = resolve })
@@ -19,7 +20,11 @@ test('workerd delivers producer failures and successes through the real sanitize
       name: 'producer', compatibilityDate: '2026-06-01', modules: true,
       script: `export default { fetch(request) {
         console.log('${marker}');
-        if (request.method === 'POST') throw new Error('${marker}');
+        if (request.method === 'POST') {
+          console.error({ msg: 'ingress.persistence.rejected', stage: 'r2', attempts: 6, private: '${marker}' });
+          throw new Error('${marker}');
+        }
+        console.warn({ msg: 'ingress.r2.recovered', attempts: 2, private: '${marker}' });
         return new Response('ok', { status: 202 });
       } }`,
       tails: ['sanitizer'],
@@ -34,7 +39,7 @@ test('workerd delivers producer failures and successes through the real sanitize
           try { await worker.tail(events); } finally { console.log = original; }
           for (const body of output) await env.CAPTURE.fetch('https://capture.invalid', { method: 'POST', body });
         } };
-      ` }, { type: 'ESModule', path: 'tail.js', contents: code.code }],
+      ` }, { type: 'ESModule', path: 'tail.js', contents: outputFiles[0].text }],
       serviceBindings: { CAPTURE: async request => {
         summaries.push(JSON.parse(await request.text()))
         if (summaries.length === 2) captured()
@@ -50,8 +55,11 @@ test('workerd delivers producer failures and successes through the real sanitize
     await complete
     assert.equal(summaries.length, 2)
     assert.ok(summaries.every(row => row.event === 'hookrelay.invocation' && row.handler === 'fetch' && row.route === 'hook'))
-    assert.ok(summaries.some(row => row.outcome === 'ok' && row.status === 202 && row.logCount === 1))
-    assert.ok(summaries.some(row => row.outcome === 'exception' && row.exceptionCount === 1))
+    assert.ok(summaries.every(row => row.ingressStage === 'r2'))
+    assert.ok(summaries.some(row => row.outcome === 'ok' && row.status === 202 && row.logCount === 2 &&
+      row.ingressResult === 'retried' && row.ingressAttempts === 2))
+    assert.ok(summaries.some(row => row.outcome === 'exception' && row.exceptionCount === 1 &&
+      row.ingressResult === 'rejected' && row.ingressAttempts === 6))
     assert.ok(!JSON.stringify(summaries).includes(marker))
   } finally { await runtime.dispose() }
 })

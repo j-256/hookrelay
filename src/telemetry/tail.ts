@@ -1,3 +1,7 @@
+import {
+  INGRESS_FAILURES, INGRESS_LOG, INLINE_ATTEMPTS, LEGACY_BATCH, RECOVERY_BATCH,
+} from '../ingress-diagnostics'
+
 export const TELEMETRY_LIMITS = Object.freeze({
   BATCH_EVENTS: 100,
   LOG_ENTRIES: 100,
@@ -53,6 +57,40 @@ function handlerCategory(event: RecordValue | null): Handler {
   return 'unknown'
 }
 
+function boundedCounter(value: unknown, limit: number): number | null {
+  const number = finite(value, limit)
+  return number !== null && Number.isInteger(number) ? number : null
+}
+
+// Only reconstruct allowlisted fields from a single structured producer marker
+function ingressDiagnostic(log: RecordValue, handler: Handler, route: Route | null) {
+  if (handler !== 'scheduled' && handler !== 'email' && route !== 'hook') return
+  if (handler !== 'scheduled' && log.level !== 'warn' && log.level !== 'error') return
+  const message = log.message
+  if (!Array.isArray(message) || message.length !== 1) return
+  const detail = record(message[0])
+  if (!detail) return
+  if (handler === 'scheduled' && detail.msg === INGRESS_LOG.SWEEP) {
+    const recovered = boundedCounter(detail.recovered, RECOVERY_BATCH)
+    const deferred = boundedCounter(detail.deferred, RECOVERY_BATCH)
+    const missing = boundedCounter(detail.missing, LEGACY_BATCH)
+    const { limited, failed } = detail
+    if (recovered === null || deferred === null || recovered + deferred > RECOVERY_BATCH ||
+        missing === null || typeof limited !== 'boolean' || typeof failed !== 'boolean') return
+    return { ingressSweep: { recovered, deferred, missing, limited, failed } }
+  }
+  if (handler !== 'email' && route !== 'hook') return
+  const attempts = boundedCounter(detail.attempts, INLINE_ATTEMPTS)
+  if (!attempts) return
+  if (log.level === 'warn' && detail.msg === INGRESS_LOG.RETRIED && attempts > 1) {
+    return { ingressResult: 'retried', ingressStage: 'r2', ingressAttempts: attempts }
+  }
+  if (log.level === 'error' && detail.msg === INGRESS_LOG.REJECTED) {
+    const stage = Object.keys(INGRESS_FAILURES).find(key => key === detail.stage)
+    if (stage) return { ingressResult: 'rejected', ingressStage: stage, ingressAttempts: attempts }
+  }
+}
+
 export function sanitizeTailEvent(input: unknown) {
   try {
     const trace = record(input)
@@ -61,12 +99,21 @@ export function sanitizeTailEvent(input: unknown) {
     const handler = handlerCategory(event)
     const request = handler === 'fetch' ? record(event?.request) : null
     const response = handler === 'fetch' ? record(event?.response) : null
+    const route = request ? routeCategory(request.url) : null
+    let diagnostic: ReturnType<typeof ingressDiagnostic>
     const logs = Array.isArray(trace.logs) ? trace.logs : null
     let warningCount = logs ? 0 : null
     let errorCount = logs ? 0 : null
     if (logs) {
       for (let index = 0; index < Math.min(logs.length, TELEMETRY_LIMITS.LOG_ENTRIES); index++) {
-        const level = record(logs[index])?.level
+        const log = record(logs[index])
+        if (!log) continue
+        const level = log.level
+        if (diagnostic?.ingressResult !== 'rejected') {
+          try { diagnostic = ingressDiagnostic(log, handler, route) ?? diagnostic } catch {
+            // Missing log details must not discard invocation counters
+          }
+        }
         if (level === 'warn') warningCount!++
         if (level === 'error') errorCount!++
       }
@@ -77,7 +124,8 @@ export function sanitizeTailEvent(input: unknown) {
       schemaVersion: 1,
       event: 'hookrelay.invocation',
       handler,
-      route: request ? routeCategory(request.url) : null,
+      route,
+      ...diagnostic,
       method: request ? METHODS.find(method => method === request.method) ?? 'OTHER' : null,
       outcome: OUTCOMES.find(outcome => outcome === trace.outcome) ?? 'unknown',
       status: status !== null && Number.isInteger(status) && status >= 100 ? status : null,

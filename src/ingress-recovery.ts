@@ -1,16 +1,15 @@
 import type { Env } from './index'
 import { MAX_PARTS, type IngressIdentity } from './ingress-crypto'
+import { INGRESS_LOG, LEGACY_BATCH, RECOVERY_BATCH } from './ingress-diagnostics'
 import { IngressFailure } from './ingress-storage'
 import { recordOperationalSignal, resolveOperationalSignal } from './operations'
 import { normalizedR2Key, resumeIngress } from './persistence'
 
 const MINUTE_MS = 60_000
-const RECOVERY_BATCH = 20
 const BACKOFF_MINUTES = 5
 const MAX_BACKOFF_MINUTES = 60
 const LEGACY_WINDOW_MS = 24 * 60 * MINUTE_MS
 const LEGACY_GRACE_MS = 5 * MINUTE_MS
-const LEGACY_BATCH = 10
 const LEGACY_CURSOR = 'ingress:legacy-cursor'
 const SWEEP_SIGNAL = { code: 'ingress-persistence-rejected', stage: 'recovery-sweep' } as const
 
@@ -108,6 +107,6 @@ export async function recoverIngress(env: Env, now = Date.now()) {
     await recordOperationalSignal(env, SWEEP_SIGNAL)
   }
   const log = result.failed || result.deferred || result.missing || result.limited ? console.warn : console.log
-  log(JSON.stringify({ msg: 'ingress.sweep', ...result, elapsedMs: Date.now() - started }))
+  log({ msg: INGRESS_LOG.SWEEP, ...result, elapsedMs: Date.now() - started })
   return result
 }

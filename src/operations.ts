@@ -1,4 +1,4 @@
-import { INGRESS_FAILURES, type IngressStage } from './ingress-storage'
+import { INGRESS_FAILURES, type IngressStage } from './ingress-diagnostics'
 import { dispatchSink } from './fanout'
 import type { Env } from './index'
 import { readRuntimeConfiguration } from './configuration/authority'

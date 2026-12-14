@@ -1,4 +1,5 @@
-import { IngressFailure, type IngressStage } from './ingress-storage'
+import { INGRESS_LOG, type IngressStage } from './ingress-diagnostics'
+import { IngressFailure } from './ingress-storage'
 import { recordOperationalSignal } from './operations'
 import { enqueuePendingDeliveries, prepareDeliveries } from './delivery'
 import type { Env } from './index'
@@ -68,12 +69,12 @@ export async function ingestEvent(
       subName: subscription.name,
       eventId,
     })
-    console.error(JSON.stringify({
-      msg: 'ingress.persistence.rejected',
+    console.error({
+      msg: INGRESS_LOG.REJECTED,
       stage: failure.stage,
       attempts: failure.attempts,
       elapsedMs: Date.now() - started,
-    }))
+    })
     throw failure
   }
 
