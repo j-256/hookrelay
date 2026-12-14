@@ -29,6 +29,7 @@ const INLINE_ATTEMPTS = 6
 const BASE_DELAY_MS = 250
 const JITTER = 0.2
 const RETRY_WINDOW_MS = 8_000
+const RETRY_SCHEDULING_MARGIN_MS = 100
 
 function retryable(error: unknown): boolean {
   const status = (error as { status?: unknown } | null)?.status
@@ -50,11 +51,13 @@ export async function writePayloads(bucket: R2Bucket, payload: Payloads, inline 
     const results = await Promise.allSettled(pending.map(async write => write()))
     pending = pending.filter((_, index) => results[index]!.status === 'rejected')
     if (pending.length === 0) return attempt
-    const delay = Math.floor(BASE_DELAY_MS * 2 ** (attempt - 1) * (1 - JITTER * Math.random()))
-    if (!inline || attempt >= INLINE_ATTEMPTS || Date.now() - started + delay > RETRY_WINDOW_MS ||
+    const remaining = RETRY_WINDOW_MS - (Date.now() - started) - RETRY_SCHEDULING_MARGIN_MS
+    if (!inline || attempt >= INLINE_ATTEMPTS || remaining <= 0 ||
         results.some(result => result.status === 'rejected' && !retryable(result.reason))) {
       throw new IngressFailure('r2', attempt)
     }
-    await new Promise(resolve => setTimeout(resolve, delay))
+    const jittered = Math.floor(BASE_DELAY_MS * 2 ** (attempt - 1) * (1 - JITTER * Math.random()))
+    await new Promise(resolve => setTimeout(resolve, Math.min(remaining, jittered)))
+    if (Date.now() - started >= RETRY_WINDOW_MS) throw new IngressFailure('r2', attempt)
   }
 }

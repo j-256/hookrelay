@@ -85,6 +85,7 @@ const ALERT_RETRY_MINUTES = 5
 export interface OperationalSignalInput {
   code: OperationalSignalCode
   stage?: IngressStage
+  attemptedAt?: string
   source?: string
   subName?: string
   eventId?: string
@@ -137,6 +138,8 @@ function parseFallback(value: string | null): FallbackSignal | null {
       observedAt: parsed.observedAt,
       ...(typeof parsed.stage === 'string' && Object.hasOwn(INGRESS_FAILURES, parsed.stage)
         ? { stage: parsed.stage as IngressStage } : {}),
+      ...(typeof parsed.attemptedAt === 'string' && !Number.isNaN(Date.parse(parsed.attemptedAt))
+        ? { attemptedAt: new Date(parsed.attemptedAt).toISOString() } : {}),
       ...(optionalText(parsed.source) ? { source: optionalText(parsed.source) } : {}),
       ...(optionalText(parsed.subName) ? { subName: optionalText(parsed.subName) } : {}),
       ...(optionalText(parsed.eventId) ? { eventId: optionalText(parsed.eventId) } : {}),
@@ -165,11 +168,17 @@ async function upsertSignal(
 ): Promise<string> {
   const definition = SIGNAL_DEFINITIONS[input.code]
   const fingerprint = await operationalSignalFingerprint(input)
+  // Do not reopen a storage failure after a concurrent request has released the same event
+  const attemptedAt = input.code === 'ingress-persistence-rejected' && input.stage !== 'event-conflict'
+    ? input.attemptedAt : undefined
   await env.EVENTS_DB.prepare(
     `INSERT INTO operational_signals
      (fingerprint, code, severity, source, sub_name, event_id, sink_name, summary,
       first_seen_at, last_seen_at, occurrences, resolved_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL
+     WHERE NOT EXISTS (
+       SELECT 1 FROM events WHERE id = ? AND sub_name = ? AND ingress_completed_at >= ?
+     )
      ON CONFLICT(fingerprint) DO UPDATE SET
        severity = excluded.severity,
        summary = excluded.summary,
@@ -191,6 +200,9 @@ async function upsertSignal(
         : definition.summary,
       observedAt,
       observedAt,
+      attemptedAt ? input.eventId ?? null : null,
+      input.subName ?? null,
+      attemptedAt ?? null,
     )
     .run()
   return fingerprint
@@ -259,7 +271,7 @@ export async function importOperationalFallbacks(env: Env): Promise<number> {
         const handled = await env.EVENTS_DB.prepare(
           `SELECT 1 FROM events WHERE id = ? AND sub_name = ? AND ingress_completed_at >= ?
            UNION ALL SELECT 1 FROM operational_signals WHERE fingerprint = ? AND resolved_at >= ? LIMIT 1`,
-        ).bind(input.eventId, input.subName ?? null, observedAt, await operationalSignalFingerprint(input), observedAt).first()
+        ).bind(input.eventId, input.subName ?? null, input.attemptedAt ?? observedAt, await operationalSignalFingerprint(input), observedAt).first()
         if (handled) {
           await env.SUBS.delete(key.name)
           continue
