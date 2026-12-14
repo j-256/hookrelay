@@ -1,4 +1,5 @@
 import { MAX_PARTS, openPayloads, sealPayloads, type IngressIdentity } from './ingress-crypto'
+import { INGRESS_LOG } from './ingress-diagnostics'
 import { IngressFailure, writePayloads, type Payloads } from './ingress-storage'
 import type { Env } from './index'
 import type { DeliveryPlan, FanoutResult, NormalizedEvent } from './types'
@@ -113,7 +114,7 @@ async function finish(env: Env, row: IngressIdentity, payload: Payloads, inline:
   } catch {
     throw new IngressFailure('d1-deliveries')
   }
-  if (attempts > 1) console.warn(JSON.stringify({ msg: 'ingress.r2.recovered', attempts }))
+  if (attempts > 1) console.warn({ msg: INGRESS_LOG.RETRIED, attempts })
 }
 
 export async function resumeIngress(env: Env, row: IngressIdentity, inline = false): Promise<void> {

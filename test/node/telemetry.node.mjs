@@ -83,6 +83,47 @@ test('tail summaries retain useful execution evidence and exclude all raw event 
   assert.ok(!JSON.stringify(summary).includes(SECRET))
 })
 
+test('only fixed intake categories and bounded counts survive a storage diagnostic', async () => {
+  const { sanitizeTailEvent, TELEMETRY_LIMITS } = await import('../../src/telemetry/tail.ts')
+  const log = (detail, level = 'error') => ({ level, message: [{ ...detail, private: SECRET }] })
+  const rejected = { msg: 'ingress.persistence.rejected', stage: 'r2', attempts: 6 }
+  const recovered = { msg: 'ingress.r2.recovered', attempts: 4 }
+  const failed = sanitizeTailEvent(event({ logs: [log(recovered, 'warn'), log(rejected)] }))
+  assert.equal(failed.ingressResult, 'rejected')
+  assert.equal(failed.ingressStage, 'r2')
+  assert.equal(failed.ingressAttempts, 6)
+  const email = sanitizeTailEvent(event({ event: { mailFrom: SECRET }, logs: [log(recovered, 'warn')] }))
+  assert.equal(email.ingressResult, 'retried')
+  assert.equal(email.ingressStage, 'r2')
+  assert.equal(email.ingressAttempts, 4)
+  const repaired = sanitizeTailEvent(event({
+    event: { cron: SECRET },
+    logs: [log({ msg: 'ingress.sweep', recovered: 2, deferred: 1, missing: 0, limited: true, failed: false }, 'warn')],
+  }))
+  assert.deepEqual(repaired.ingressSweep, { recovered: 2, deferred: 1, missing: 0, limited: true, failed: false })
+  assert.ok(!JSON.stringify([failed, email, repaired]).includes(SECRET))
+  for (const logs of [
+    [log({ ...rejected, stage: SECRET })], [log({ ...rejected, stage: '__proto__' })],
+    [log({ ...rejected, attempts: Infinity })], [log({ ...rejected, attempts: 1.1 })],
+    [log({ ...rejected, attempts: 7 })], [log(recovered, 'info')],
+    [{ level: 'error', message: [rejected, SECRET] }],
+    [{ level: 'error', message: [JSON.stringify(rejected)] }],
+    [...Array(TELEMETRY_LIMITS.LOG_ENTRIES).fill({ level: 'log' }), log(rejected)],
+  ]) {
+    const summary = sanitizeTailEvent(event({ logs }))
+    assert.equal(summary.ingressResult, undefined)
+    assert.ok(!JSON.stringify(summary).includes(SECRET))
+  }
+  assert.equal(sanitizeTailEvent(event({ event: { queue: SECRET }, logs: [log(rejected)] })).ingressStage, undefined)
+  const unreadable = sanitizeTailEvent(event({ logs: [{ level: 'error', get message() { throw new Error(SECRET) } }] }))
+  assert.equal(unreadable.errorCount, 1)
+  assert.equal(unreadable.ingressStage, undefined)
+  const badSweep = sanitizeTailEvent(event({
+    event: { cron: SECRET }, logs: [log({ msg: 'ingress.sweep', recovered: SECRET, failed: false })],
+  }))
+  assert.equal(badSweep.ingressSweep, undefined)
+})
+
 test('unknown handler metadata and invalid strings cannot become telemetry labels', async () => {
   const { sanitizeTailEvent } = await import('../../src/telemetry/tail.ts')
   const result = sanitizeTailEvent(event({

@@ -1,16 +1,4 @@
-export const INGRESS_FAILURES = {
-  'd1-capacity': 'D1 ingress recovery storage reached its capacity limit',
-  'd1-event': 'D1 could not persist an authenticated event',
-  r2: 'R2 could not store the event payloads',
-  'd1-deliveries': 'D1 could not prepare the event for delivery',
-  'recovery-key': 'The ingress recovery key is unavailable or invalid',
-  'recovery-payload': 'The encrypted ingress payload could not be prepared or verified',
-  'recovery-sweep': 'The scheduled ingress recovery pass could not finish',
-  'legacy-incomplete': 'An older event has no delivery decisions and is missing stored payloads',
-  'event-conflict': 'An existing event belongs to a different subscription',
-} as const
-
-export type IngressStage = keyof typeof INGRESS_FAILURES
+import { INGRESS_FAILURES, INLINE_ATTEMPTS, type IngressStage } from './ingress-diagnostics'
 
 export class IngressFailure extends Error {
   constructor(readonly stage: IngressStage, readonly attempts = 1) {
@@ -25,7 +13,6 @@ export interface Payloads {
   contentType: string
 }
 
-const INLINE_ATTEMPTS = 6
 const BASE_DELAY_MS = 250
 const JITTER = 0.2
 const RETRY_WINDOW_MS = 8_000
