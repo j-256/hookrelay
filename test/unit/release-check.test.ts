@@ -72,6 +72,21 @@ describe('release migration verification', () => {
     expect(deps.log).toHaveBeenCalledWith('Production D1 migrations are current (2 applied)')
   })
 
+  it('checks the selected Worker for recovery custody only on versions with the migration', async () => {
+    const migrations = [...MIGRATIONS, '0020_ingress_recovery.sql']
+    const deps = dependencies(migrations)
+    deps.listMigrations = async () => migrations
+    deps.readConfig = async () => JSON.stringify({ ...JSON.parse(wranglerConfig()), name: 'selected' })
+    const inventory = vi.fn(async () => false)
+    deps.hasRecoverySecret = inventory
+    await expect(checkProductionMigrations(deps)).rejects.toThrow('INGRESS_RECOVERY_KEYS')
+    expect(inventory).toHaveBeenCalledWith('selected')
+    inventory.mockResolvedValue(true)
+    await expect(checkProductionMigrations(deps)).resolves.toBeUndefined()
+    deps.readConfig = async () => wranglerConfig()
+    await expect(checkProductionMigrations(deps)).rejects.toThrow('Cannot verify')
+  })
+
   it('fails closed when production returns malformed ledger rows', async () => {
     const deps = dependencies()
     deps.query = vi.fn(async () => [{ migration: MIGRATIONS[0] }])

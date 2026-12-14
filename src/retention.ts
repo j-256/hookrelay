@@ -45,19 +45,16 @@ export async function runD1Retention(
     if (claim.meta.changes === 0) return { status: 'skipped', deleted: 0 }
 
     const cutoff = new Date(now.getTime() - retention.d1Days * DAY_MILLISECONDS).toISOString()
-    const candidates = await env.EVENTS_DB.prepare(
-      `SELECT id FROM events WHERE received_at < ? ORDER BY received_at ASC LIMIT ?`,
-    )
-      .bind(cutoff, D1_RETENTION_BATCH_SIZE)
-      .all<{ id: string }>()
-    const eventIds = (candidates.results ?? []).map((row) => row.id)
-    if (eventIds.length > 0) {
-      const placeholders = eventIds.map(() => '?').join(', ')
-      await env.EVENTS_DB.prepare(`DELETE FROM events WHERE id IN (${placeholders})`)
-        .bind(...eventIds)
-        .run()
-    }
-    const deleted = eventIds.length
+    const prune = await env.EVENTS_DB.prepare(
+      `DELETE FROM events WHERE id IN (
+         SELECT id FROM events WHERE received_at < ? AND ingress_due_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM deliveries WHERE event_id = events.id
+             AND status IN ('pending', 'queued', 'processing', 'retrying'))
+           ORDER BY received_at ASC LIMIT ?
+       ) RETURNING 1 AS removed`,
+    ).bind(cutoff, D1_RETENTION_BATCH_SIZE).all()
+    // D1 meta.changes also counts cascaded delivery deletes
+    const deleted = prune.results.length
     await env.EVENTS_DB.prepare(
       `INSERT INTO maintenance_state (key, value, updated_at)
        VALUES (?, ?, ?)

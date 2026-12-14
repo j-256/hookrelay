@@ -546,6 +546,21 @@ describe('validateRoutes', () => {
     expect(issues.join('\n')).toMatch(/duplicate sub slugHash/)
   })
 
+  it('reserves the recovery key for encrypted payloads', () => {
+    expect(() => parseRoutes(ROUTES.replace('HMAC_GH', 'INGRESS_RECOVERY_KEYS'))).toThrow()
+    const routes = parseRoutes(ROUTES)
+    const issues = validateRoutes({
+      ...routes,
+      sinks: [{ name: 'phone', type: 'discord', urlEnv: 'INGRESS_RECOVERY_KEYS' }],
+    }, {
+      knownSources: new Set(['github', 'statuspage']),
+      knownSinkTypes: new Set(['discord']),
+      sinkSchemas: {},
+      secretsAvailable: new Set(['HMAC_GH', 'INGRESS_RECOVERY_KEYS']),
+    })
+    expect(issues.join(' ')).toContain('cannot use the ingress recovery key')
+  })
+
   it('reports duplicate event type filter patterns', () => {
     const cfg = parseRoutes(FILTERED_ROUTES.replace('pull_request.closed', 'pull_request.opened'))
     const issues = validateRoutes(cfg, {

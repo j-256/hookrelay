@@ -1,5 +1,6 @@
 import { githubSetupMetadata } from '../src/lib/github-setup'
 import { HANDOFF_KEYS, handoffAuthSchema, handoffMetadataSchema } from '../src/lib/github-handoff'
+import { RECOVERY_SECRET } from '../src/lib/secret'
 import { parse as parseJsonc, ParseError } from 'jsonc-parser'
 import { z } from 'zod'
 import { readFile } from 'node:fs/promises'
@@ -81,8 +82,8 @@ export const subSchema = z
     auth: z.union([
       z.object({
         scheme: z.string().min(1),
-        secretEnv: z.string().min(1).refine(value => value !== HANDOFF_KEYS),
-        alternateSecretEnvs: z.array(z.string().min(1).refine(value => value !== HANDOFF_KEYS)).min(1).optional(),
+        secretEnv: z.string().min(1).refine(value => value !== HANDOFF_KEYS && value !== RECOVERY_SECRET),
+        alternateSecretEnvs: z.array(z.string().min(1).refine(value => value !== HANDOFF_KEYS && value !== RECOVERY_SECRET)).min(1).optional(),
         derivationId: z.uuid().optional(),
       }).strict(),
       handoffAuthSchema,
@@ -504,6 +505,9 @@ export function validateRoutes(routes: Routes, ctx: ValidateContext): string[] {
     for (const [k, v] of Object.entries(sink)) {
       if (k.endsWith('Env') && typeof v === 'string' && !ctx.secretsAvailable.has(v)) {
         issues.push(`sink '${sink.name}': secret ${v} (referenced via ${k}) not set in Wrangler`)
+      }
+      if (k.endsWith('Env') && v === RECOVERY_SECRET) {
+        issues.push(`sink '${sink.name}': ${k} cannot use the ingress recovery key`)
       }
     }
   }

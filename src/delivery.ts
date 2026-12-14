@@ -204,18 +204,23 @@ export async function ensureDeliveryRows(
   }
 }
 
+// Staged delivery rows protect sink custody while R2 is unavailable
+const PAYLOAD_READY = `NOT EXISTS (
+  SELECT 1 FROM events WHERE id = deliveries.event_id AND ingress_due_at IS NOT NULL
+)`
+
 async function pendingDeliveries(env: Env, eventId?: string): Promise<DeliveryRow[]> {
   const statement = eventId
     ? env.EVENTS_DB.prepare(
         `SELECT event_id, sink_name, generation, status, attempts, last_error, decision_reason, lease_until
          FROM deliveries
-         WHERE status = 'pending' AND event_id = ?
+         WHERE status = 'pending' AND event_id = ? AND ${PAYLOAD_READY}
          ORDER BY updated_at ASC LIMIT ?`,
       ).bind(eventId, OUTBOX_BATCH_SIZE)
     : env.EVENTS_DB.prepare(
         `SELECT event_id, sink_name, generation, status, attempts, last_error, decision_reason, lease_until
          FROM deliveries
-         WHERE status = 'pending'
+         WHERE status = 'pending' AND ${PAYLOAD_READY}
          ORDER BY updated_at ASC LIMIT ?`,
       ).bind(OUTBOX_BATCH_SIZE)
   const result = await statement.all<DeliveryRow>()
@@ -269,7 +274,7 @@ async function reservePendingForPublish(
   const reserved = await env.EVENTS_DB.prepare(
     `UPDATE deliveries
      SET generation = generation + 1, updated_at = ?
-     WHERE event_id = ? AND sink_name = ? AND generation = ? AND status = 'pending'`,
+     WHERE ${PAYLOAD_READY} AND event_id = ? AND sink_name = ? AND generation = ? AND status = 'pending'`,
   )
     .bind(timestamp, row.event_id, row.sink_name, row.generation)
     .run()
@@ -365,7 +370,7 @@ async function claimDelivery(
     `UPDATE deliveries
      SET status = 'processing', attempts = attempts + 1, updated_at = ?, lease_until = ?
      WHERE event_id = ? AND sink_name = ?
-       AND generation = ?
+       AND generation = ? AND ${PAYLOAD_READY}
        AND status IN ('pending', 'queued', 'processing', 'retrying')
        AND (status != 'processing' OR lease_until IS NULL OR lease_until <= ?)`,
   )
@@ -659,7 +664,7 @@ export async function redriveDelivery(
     `UPDATE deliveries
      SET status = 'pending', last_error = NULL, updated_at = ?, resolved_at = NULL, resolution_reason = NULL,
          delivered_at = NULL, lease_until = NULL
-     WHERE event_id = ? AND sink_name = ? AND generation = ? AND status = ? AND resolved_at IS NULL`,
+     WHERE event_id = ? AND sink_name = ? AND generation = ? AND status = ? AND resolved_at IS NULL AND ${PAYLOAD_READY}`,
   )
     .bind(timestamp, eventId, sinkName, row.generation, row.status)
     .run()

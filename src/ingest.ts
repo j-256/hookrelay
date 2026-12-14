@@ -1,6 +1,6 @@
 import { IngressFailure, type IngressStage } from './ingress-storage'
 import { recordOperationalSignal } from './operations'
-import { prepareDeliveries } from './delivery'
+import { enqueuePendingDeliveries, prepareDeliveries } from './delivery'
 import type { Env } from './index'
 import { applySubscriptionFilter, eventPassesFilter } from './lib/event-filter'
 import { persistEvent, primaryKey } from './persistence'
@@ -53,9 +53,11 @@ export async function ingestEvent(
   let persisted
   let enqueue
   try {
-    persisted = await persistEvent(env, planned.event, rawBody, contentType, subscriptionHash)
+    persisted = await persistEvent(env, planned.event, rawBody, contentType, subscriptionHash, planned.deliveries)
     stage = 'd1-deliveries'
-    enqueue = await prepareDeliveries(env, eventId, planned.deliveries)
+    enqueue = persisted.legacy
+      ? await prepareDeliveries(env, eventId, planned.deliveries)
+      : await enqueuePendingDeliveries(env, eventId)
   } catch (error) {
     const failure = error instanceof IngressFailure ? error : new IngressFailure(stage)
     await recordOperationalSignal(env, {

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { RECOVERY_SECRET } from './secret'
 
 export const GITHUB_APP_LIMITS = Object.freeze({
   JWT_SKEW_SECONDS: 60, JWT_LIFETIME_SECONDS: 540, AUTHORITY_AGE_MS: 60000,
@@ -22,7 +23,7 @@ const base = z.object({
 })
 export const githubAuthDescriptorSchema = z.discriminatedUnion('mode', [
   base.extend({ mode: z.literal('app'), appId: githubProviderId, installationId: githubProviderId, accountId: githubProviderId, keySecretName: z.string().regex(/^GITHUB_APP_[A-Z0-9_]{1,80}$/), fingerprint: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
-  base.extend({ mode: z.literal('token'), tokenSecretName: z.string().regex(/^[A-Z][A-Z0-9_]{0,99}$/), fingerprint: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+  base.extend({ mode: z.literal('token'), tokenSecretName: z.string().regex(/^[A-Z][A-Z0-9_]{0,99}$/).refine(name => name !== RECOVERY_SECRET), fingerprint: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
   base.extend({ mode: z.literal('gh') }).strict(),
 ])
 export type GitHubAuthenticationMode = 'app' | 'token' | 'gh'

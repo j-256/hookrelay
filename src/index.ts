@@ -16,6 +16,7 @@ import {
   handleQueueBatch,
 } from './delivery'
 import { handleEmail, type IncomingEmailMessage } from './email'
+import { recoverIngress } from './ingress-recovery'
 import { handleHook } from './router'
 import { runOperationalMaintenance } from './operations'
 import { runD1Retention } from './retention'
@@ -35,6 +36,7 @@ export interface Env {
   SINKS: KVNamespace
   EVENTS_DB: D1Database
   EVENTS_RAW: R2Bucket
+  INGRESS_RECOVERY_KEYS: string
   DELIVERY_QUEUE: Queue<DeliveryMessage>
   DELIVERY_QUEUE_NAME?: string
   DELIVERY_DLQ_NAME?: string
@@ -117,6 +119,7 @@ export default {
   },
 
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+    await recoverIngress(env)
     const result = await enqueuePendingDeliveries(env)
     if (result.queued > 0 || result.deferred > 0) {
       console.log(JSON.stringify({
