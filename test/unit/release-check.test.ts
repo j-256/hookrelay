@@ -3,6 +3,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   checkProductionMigrations,
+  checkWorkerDeployment,
   migrationLedgerStatement,
   parseReleaseMigrationConfig,
   requireCurrentProductionMigrations,
@@ -79,12 +80,14 @@ describe('release migration verification', () => {
     deps.readConfig = async () => JSON.stringify({ ...JSON.parse(wranglerConfig()), name: 'selected' })
     const inventory = vi.fn(async () => false)
     deps.hasRecoverySecret = inventory
-    await expect(checkProductionMigrations(deps)).rejects.toThrow('INGRESS_RECOVERY_KEYS')
+    await expect(checkProductionMigrations(deps)).resolves.toBeUndefined()
+    expect(inventory).not.toHaveBeenCalled()
+    await expect(checkWorkerDeployment(deps)).rejects.toThrow('INGRESS_RECOVERY_KEYS')
     expect(inventory).toHaveBeenCalledWith('selected')
     inventory.mockResolvedValue(true)
-    await expect(checkProductionMigrations(deps)).resolves.toBeUndefined()
+    await expect(checkWorkerDeployment(deps)).resolves.toBeUndefined()
     deps.readConfig = async () => wranglerConfig()
-    await expect(checkProductionMigrations(deps)).rejects.toThrow('Cannot verify')
+    await expect(checkWorkerDeployment(deps)).rejects.toThrow('Cannot verify')
   })
 
   it('fails closed when production returns malformed ledger rows', async () => {
