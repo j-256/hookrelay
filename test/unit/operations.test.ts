@@ -120,6 +120,16 @@ describe('operational signals', () => {
     ).resolves.toEqual({ code: 'ingress-persistence-rejected', occurrences: 1 })
   })
 
+  it('keeps the failed stage through fallback and coalesces by event across stages', async () => {
+    const signal = { code: 'ingress-persistence-rejected' as const, eventId: EVENT_ID }
+    await recordOperationalSignal(withUnavailableDatabase(), { ...signal, stage: 'd1-event' })
+    await importOperationalFallbacks(env)
+    const summary = () => env.EVENTS_DB.prepare('SELECT summary, occurrences FROM operational_signals').first()
+    expect(await summary()).toEqual({ summary: 'D1 could not persist an authenticated event', occurrences: 1 })
+    await recordOperationalSignal(env, { ...signal, stage: 'r2' })
+    expect(await summary()).toEqual({ summary: 'R2 could not store the event payloads', occurrences: 2 })
+  })
+
   it('records stale active deliveries and resolves them on recovery', async () => {
     await env.EVENTS_DB.prepare(
       `INSERT INTO events

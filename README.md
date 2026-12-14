@@ -429,6 +429,8 @@ The primary queue retries failures with bounded exponential backoff and honors a
 
 If queue publication itself fails, the row remains `pending`. The Cron Trigger republishes pending rows every five minutes, so recovery does not depend on the webhook provider sending the event again. Every publication reserves a new generation first, which makes late messages from an uncertain earlier publish or manual-retry cycle harmless.
 
+Hookrelay writes raw and normalized payloads independently with create-only R2 requests. It retries failed writes with jittered exponential delays, up to six attempts per object within an eight-second retry window. That window limits starting retries and cannot interrupt a slow request. The operational signal retains a fixed summary of the failed storage or delivery stage without provider exception text.
+
 Delivery is at least once. The D1 claim and lease suppress ordinary duplicate queue messages, but a sink can still receive a duplicate if it accepts a request and the Worker stops before recording success. That tradeoff avoids silently losing the notification.
 
 ## Operational health

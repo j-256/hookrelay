@@ -1,0 +1,54 @@
+export const INGRESS_FAILURES = {
+  'd1-event': 'D1 could not persist an authenticated event',
+  r2: 'R2 could not store the event payloads',
+  'd1-deliveries': 'D1 could not prepare the event for delivery',
+} as const
+
+export type IngressStage = keyof typeof INGRESS_FAILURES
+
+export class IngressFailure extends Error {
+  constructor(readonly stage: IngressStage, readonly attempts = 1) {
+    super(INGRESS_FAILURES[stage])
+  }
+}
+
+interface Payloads {
+  keys: { raw: string; json: string }
+  raw: Uint8Array
+  json: string
+  contentType: string
+}
+
+const INLINE_ATTEMPTS = 6
+const BASE_DELAY_MS = 250
+const JITTER = 0.2
+const RETRY_WINDOW_MS = 8_000
+
+function retryable(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status
+  return typeof status !== 'number' || status === 408 || status === 429 || status >= 500
+}
+
+// Never replace an object accepted by a concurrent attempt or a write whose response was lost
+export async function writePayloads(bucket: R2Bucket, payload: Payloads, inline = true): Promise<number> {
+  const started = Date.now()
+  const options = (contentType: string) => ({
+    onlyIf: new Headers({ 'If-None-Match': '*' }),
+    httpMetadata: { contentType },
+  })
+  let pending = [
+    () => bucket.put(payload.keys.raw, payload.raw, options(payload.contentType)),
+    () => bucket.put(payload.keys.json, payload.json, options('application/json')),
+  ]
+  for (let attempt = 1; ; attempt++) {
+    const results = await Promise.allSettled(pending.map(async write => write()))
+    pending = pending.filter((_, index) => results[index]!.status === 'rejected')
+    if (pending.length === 0) return attempt
+    const delay = Math.floor(BASE_DELAY_MS * 2 ** (attempt - 1) * (1 - JITTER * Math.random()))
+    if (!inline || attempt >= INLINE_ATTEMPTS || Date.now() - started + delay > RETRY_WINDOW_MS ||
+        results.some(result => result.status === 'rejected' && !retryable(result.reason))) {
+      throw new IngressFailure('r2', attempt)
+    }
+    await new Promise(resolve => setTimeout(resolve, delay))
+  }
+}
