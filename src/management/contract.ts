@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { authorityIdSchema } from '../configuration/authority'
 import { subscriptionPolicySchema } from '../configuration/policy'
+import { handoffProfileSchema } from '../lib/github-handoff'
 import { githubSetupEvents, githubSetupRepository } from '../lib/github-setup'
 import { resolutionInput, signalPageInput } from '../operational-review'
 import { lifecycleInputs } from './lifecycle-contract'
@@ -20,6 +21,7 @@ export const MANAGEMENT_LIMITS = Object.freeze({
   PRUNE_BATCH: 100,
   CREDENTIAL_BYTES: 32768,
 })
+export const githubNodeId = z.string().max(128).regex(/^[A-Za-z0-9_=-]+$/)
 export const GITHUB_INVENTORY_LIMITS = Object.freeze({ PAGE_SIZE: 25, MAX_PAGE: 100, EVENTS: 100, EVENT_NAME_CHARACTERS: 80 })
 export const DELIVERY_STATES = [
   'pending', 'queued', 'processing', 'retrying', 'delivered', 'filtered', 'exhausted',
@@ -66,6 +68,10 @@ export const managementInputs = {
   configuration_policy_apply: context.extend({ planId: z.uuid() }).strict(),
   configuration_policy_get: context.extend({ planId: z.uuid() }).strict(),
   github_auth_status: context,
+  github_repository_audit: context.extend({
+    repository: githubSetupRepository,
+    linked: z.array(managementName).max(GITHUB_INVENTORY_LIMITS.PAGE_SIZE).default([]),
+  }).strict(),
   github_repository_hooks: context.extend({
     repository: githubSetupRepository,
     page: z.number().int().min(1).max(GITHUB_INVENTORY_LIMITS.MAX_PAGE).default(1),
@@ -74,6 +80,7 @@ export const managementInputs = {
   github_setup_plan: context.extend({
     planId: z.uuid(), authorityId: authorityIdSchema, revision: z.number().int().nonnegative(),
     resourceId: z.uuid().nullable(), name: managementName, repository: githubSetupRepository,
+    audit: z.object({ profile: handoffProfileSchema, nodeId: githubNodeId, repositoryId: z.number().int().positive().safe() }).strict().optional(),
     events: githubSetupEvents, sinks: z.array(managementName).min(1).max(25)
       .refine(values => new Set(values).size === values.length),
   }).strict(),

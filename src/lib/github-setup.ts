@@ -12,6 +12,10 @@ export const GITHUB_SETUP_EVENTS = [
   'check_suite',
   'repository',
   'deployment_status',
+  'star',
+  'code_scanning_alert',
+  'dependabot_alert',
+  'secret_scanning_alert',
 ] as const
 export const githubSetupRepository = z
   .string()

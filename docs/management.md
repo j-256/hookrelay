@@ -41,11 +41,16 @@ Send `{ "command": "snapshot", "input": { "workspaceId": "example", "actorId": "
 | `configuration_policy_apply` | `planId` | Durable policy acceptance receipt, or a conflict requiring a new review |
 | `configuration_policy_get` | `planId` | Original policy review or receipt for reconciliation |
 | `github_repository_hooks` | Canonical `repository`, optional `page` | Live repository webhook IDs, active state, and events; no private configuration |
+| `github_repository_audit` | Canonical `repository` and optional `linked` subscription names | Redacted receiver matches, profile and routing metadata, numeric repository ID, node ID, completeness, and observation time |
 | `github_setup_configuration` | None | Setup availability and missing prerequisite |
-| `github_setup_plan` | `planId`, authority ID/revision, nullable `resourceId`, name, repository, events, sinks | Expiring setup or installation review |
+| `github_setup_plan` | `planId`, authority ID/revision, nullable `resourceId`, name, repository, events, sinks, and optional `audit` | Expiring setup or installation review |
 | `github_setup_apply` | `planId` | Durable routing and installation progress |
 | `github_setup_get` | `planId` | Saved review and read-only reconciliation of uncertain installation |
 | `github_setup_status` | `resourceId` | Separate routing, installation and sampled delivery evidence |
+
+Use `github_repository_audit` with read access and an active configuration authority. Hookrelay checks GitHub repository identity, compares private receivers inside the provider against canonical routes and aliases, and omits other origins. An orphan has an exact receiver on the configured origin with no matching active route, retired route, or alias. An invalid receiver, an unavailable repository, and an incomplete inventory require inspection. No read sends a ping. A match establishes configuration only. The read uses up to `GITHUB_HOOK_LIMITS.PAGES` pages of `GITHUB_INVENTORY_LIMITS.PAGE_SIZE` hooks per repository and bounded configuration queries. Stop on incomplete results and refresh after a configuration change.
+
+For reviewed profile installation pass `audit` with the observed numeric `repositoryId`, GitHub `nodeId`, and `profile` (`activity`, `stars`, or `alerts`) to setup. Use the corresponding [fleet name and events](../integrations/github-fleet/README.md#managed-topology) and select destinations explicitly. Review and apply both check the repository identity, routing revision, and complete inventory before a new installation. Resolve conflicting receivers first. Profile creation applies the same delivery filters as manual handoff. Ordinary custom setup retains its event selection.
 
 Delivery metadata includes the event and sink identity, subscription and source names, generation, status, attempts, fixed filtering reason, received time, update time, and successful delivery time. It excludes provider titles, bodies, URLs, raw storage keys, route hashes, authentication configuration, sink definitions, and exception text. Malformed metadata fails closed with `metadata_invalid`; a failed read is not an empty or healthy instance.
 
