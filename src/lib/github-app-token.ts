@@ -4,6 +4,7 @@ import { z } from 'zod'
 import {
   GITHUB_APP_LIMITS as LIMITS,
   GitHubAuthError,
+  GitHubRepositoryAccessError,
   githubProviderId,
   githubRepository,
   githubRepositoryName,
@@ -12,6 +13,8 @@ import {
   type GitHubHookCapability,
 } from './github-app-contract'
 
+// GitHub also uses 422 for permission problems, so unknown rejections must remain denials
+const REPOSITORY_UNAVAILABLE = 'There is at least one repository that does not exist or is not accessible to the parent installation.'
 const API_ORIGIN = 'https://api.github.com'
 const API_VERSION = '2022-11-28'
 const RSA = Object.freeze({ name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' })
@@ -255,8 +258,12 @@ async function request(input: GitHubInstallationVerification, token?: { reposito
       },
       input.onProviderRequest,
     )
-    if (!response.ok) void response.body?.cancel().catch(() => {})
     const retryAt = githubRetryAt(response, (input.now ?? Date.now)())
+    if (retryAt === null && response.status === 422 && token && 'repositories' in token) {
+      const body = await readGitHubAppJson(response, signal).catch(() => null)
+      if (z.object({ message: z.literal(REPOSITORY_UNAVAILABLE) }).safeParse(body).success)
+        throw new GitHubRepositoryAccessError('repository_unavailable')
+    } else if (!response.ok) void response.body?.cancel().catch(() => {})
     if (retryAt !== null) throw new GitHubAuthError('rate_limited', retryAt, providerStage, response.status)
     if ([401, 403, 404].includes(response.status) || (token && response.status === 422)) throw new GitHubAuthError('denied', null, providerStage, response.status)
     if (!response.ok || response.status >= 300) throw new GitHubAuthError('unavailable', null, providerStage, response.status)

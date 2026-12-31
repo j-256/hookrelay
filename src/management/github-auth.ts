@@ -7,7 +7,7 @@ import {
   readGitHubRuntimePolicy,
   listGitHubRuntimeDescriptors,
 } from '../configuration/github-auth'
-import { admitsGitHubRepository, GitHubAuthError, GITHUB_APP_LIMITS } from '../lib/github-app-contract'
+import { admitsGitHubRepository, GitHubAuthError, GitHubRepositoryAccessError, GITHUB_APP_LIMITS } from '../lib/github-app-contract'
 import { authorizeManagement, type ManagementPrincipal } from './access'
 import {
   resolveGitHubAuth,
@@ -102,15 +102,18 @@ export async function selectRuntimeGitHubAuth(
   if (pinned) return pinned
   const policy = await readGitHubRuntimePolicy(query)
   if (policy.mode === 'legacy') return null
-  const descriptors = (await listGitHubRuntimeDescriptors(query, workspaceId)).filter(
+  const available = (await listGitHubRuntimeDescriptors(query, workspaceId)).filter(
+    (item) => item.mode !== 'gh',
+  )
+  const scoped = available.filter(item => admitsGitHubRepository(item, repositoryFullName))
+  if (available.length && !scoped.length) throw new GitHubRepositoryAccessError('outside_scope')
+  const descriptors = scoped.filter(
     (item) =>
-      item.mode !== 'gh' &&
-      admitsGitHubRepository(item, repositoryFullName) &&
       (item.capabilities.includes(capability) ||
         (capability === 'repository-hooks-read' &&
           item.capabilities.includes('repository-hooks-write'))),
   )
-  if (descriptors.length !== 1 || descriptors[0]!.mode === 'gh') throw new GitHubAuthError('denied')
+  if (descriptors.length !== 1) throw new GitHubAuthError('denied')
   return { mode: descriptors[0]!.mode, descriptorId: descriptors[0]!.id }
 }
 export type RuntimeGitHubAuthentication = {

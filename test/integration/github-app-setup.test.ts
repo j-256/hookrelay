@@ -15,6 +15,8 @@ import { readGitHubRepositoryHooks } from '../../src/management/lifecycle-github
 import { githubAppKeyFingerprint } from '../../src/lib/github-app-token'
 import { assertGitHubAuthFence } from '../../src/configuration/github-auth'
 import { resolveGitHubAuth } from '../../src/lib/github-auth'
+import { handleManagement } from '../../src/management'
+import { managementTokenHash } from '../../src/management/access'
 import type { Env } from '../../src/index'
 import type { GitHubAuthDescriptor } from '../../src/lib/github-app-contract'
 const query = configurationQuery(env.EVENTS_DB)
@@ -205,6 +207,45 @@ async function setupMode(mode: 'app' | 'token' | 'owner') {
 }
 describe('all repositories for one owner', () => {
   beforeEach(() => setupMode('owner'))
+  async function denial(repository: string, command = 'github_repository_audit') {
+    const token = 'hkr_' + 's'.repeat(43)
+    const tokenHash = await managementTokenHash(token)
+    const binding = new Proxy(runtime, {
+      get(target, prop, receiver) {
+        if (prop === 'MANAGEMENT_CREDENTIALS') return JSON.stringify([{ ...principal, tokenHash }])
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const response = await handleManagement(new Request('https://hooks.example/admin/api/v1', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify({ command, input: { ...context, repository } }),
+    }), binding)
+    expect(response.status).toBe(403)
+    const body = await response.json() as { error: { code: string; reason?: string } }
+    expect(body.error.code).toBe('denied')
+    expect(JSON.stringify(body)).not.toMatch(/private-canary|provider-app|access_tokens|parent installation/)
+    return body.error.reason
+  }
+  it('distinguishes an excluded name from an unexpected installation denial only in audits', async () => {
+    expect(await denial('other/repo')).toBe('outside_scope')
+    expect(await denial('other/repo', 'github_repository_hooks')).toBeUndefined()
+    expect(fetch).not.toHaveBeenCalled()
+    selection = 'selected'
+    expect(await denial('owner/repo')).toBeUndefined()
+    expect(minted).toBe(0)
+  })
+  it.each([
+    ['There is at least one repository that does not exist or is not accessible to the parent installation.', 'repository_unavailable'],
+    ['Validation failed', undefined],
+  ])('only explains a specific single-name rejection (%s)', async (message, reason) => {
+    const original = vi.mocked(fetch).getMockImplementation()!
+    vi.mocked(fetch).mockImplementation((input, init) => String(input).endsWith('/access_tokens')
+      ? Promise.resolve(Response.json({ message, private: 'private-canary' }, { status: 422 }))
+      : original(input, init))
+    expect(await denial('owner/repo')).toBe(reason)
+    expect(creates).toBe(0)
+  })
   it('checks the owner for each new inventory and uses one read token per request', async () => {
     const inventory = (repository: string) => readGitHubRepositoryHooks(runtime, principal, { ...context, repository, page: 1 })
     await expect(inventory('elsewhere/repo')).rejects.toMatchObject({ code: 'denied' })
