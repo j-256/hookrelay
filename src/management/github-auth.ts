@@ -1,18 +1,19 @@
 import type { Env } from '../index'
 import { configurationQuery, configurationDigest } from '../configuration/authority'
 import {
+  assertGitHubAuthCooldown,
+  assertGitHubAuthFence,
   readGitHubAuthDescriptor,
   readGitHubRuntimePolicy,
   listGitHubRuntimeDescriptors,
 } from '../configuration/github-auth'
-import { GitHubAuthError, GITHUB_APP_LIMITS } from '../lib/github-app-contract'
+import { admitsGitHubRepository, GitHubAuthError, GITHUB_APP_LIMITS } from '../lib/github-app-contract'
 import { authorizeManagement, type ManagementPrincipal } from './access'
 import {
   resolveGitHubAuth,
   recordGitHubAuthResponse,
   githubTokenFingerprint,
 } from '../lib/github-auth'
-import { assertGitHubAuthFence } from '../configuration/github-auth'
 import { assertCurrentManagementGrant } from './access'
 import type { GitHubAuthLease, GitHubHookCapability } from '../lib/github-app-contract'
 import type { ManagementContext } from './contract'
@@ -55,6 +56,7 @@ export async function readGitHubAuthStatus(
           mode: item.mode,
           revision: item.revision,
           capabilities: item.capabilities,
+          allRepositoriesForOwner: item.mode === 'app' ? item.allRepositoriesForOwner : undefined,
         })),
         observedAt: new Date().toISOString(),
       }
@@ -84,6 +86,7 @@ export async function readGitHubAuthStatus(
     state: descriptor.state,
     capabilities: descriptor.capabilities,
     repositoryNames: descriptor.repositories.map((repo) => repo.fullName),
+    allRepositoriesForOwner: descriptor.mode === 'app' ? descriptor.allRepositoriesForOwner : undefined,
     observedAt: new Date().toISOString(),
   }
 }
@@ -102,7 +105,7 @@ export async function selectRuntimeGitHubAuth(
   const descriptors = (await listGitHubRuntimeDescriptors(query, workspaceId)).filter(
     (item) =>
       item.mode !== 'gh' &&
-      item.repositories.some((repo) => repo.fullName === repositoryFullName) &&
+      admitsGitHubRepository(item, repositoryFullName) &&
       (item.capabilities.includes(capability) ||
         (capability === 'repository-hooks-read' &&
           item.capabilities.includes('repository-hooks-write'))),
@@ -175,6 +178,13 @@ export async function createRuntimeGitHubAuthentication(
         if (legacyHash && legacyHash !== digest) throw new GitHubAuthError('conflict')
         legacyHash = digest
         return { token, fence: null }
+      }
+      // Reuse a grant only for reads in this request, with the original repository and deadline
+      const current = result.current
+      if (current?.ownerScoped && phase === 'read' && !refreshToken && current.validUntil > Date.now()) {
+        await assertGitHubAuthCooldown(query, current.quotaKey)
+        await assertGitHubAuthFence(query, current.fence)
+        return { token: current.token, fence: current.fence }
       }
       const started = Date.now()
       const lease = await resolveGitHubAuth({

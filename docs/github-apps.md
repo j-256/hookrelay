@@ -2,7 +2,7 @@
 
 Hookrelay can manage repository webhooks using its own GitHub App or an explicitly selected manual token. It works independently of Maintainer HQ. HQ uses a separate App and keeps its own signing key; neither product lends credentials to the other. Both still require the existing Hookrelay management grant, workspace admission and reviewed operation.
 
-One App registration can belong to a trusted deployment operator and serve multiple installations. Each provider descriptor binds one installation, explicit numeric repository identities, admitted management workspaces and hook capabilities. A workspace does not require another App registration. Separate operators can use separate registrations and deployment credentials. An App must be public for other GitHub accounts to install it; this registration setting does not make the Hookrelay or HQ deployment publicly accessible. See [GitHub's visibility rules](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private).
+One App registration can belong to a trusted deployment operator and serve multiple installations. Each App descriptor binds one installation, a repository scope, admitted management workspaces, and hook capabilities. A workspace does not require another App registration. Separate operators can use separate registrations and deployment credentials. An App must be public for other GitHub accounts to install it. This registration setting does not make the Hookrelay or HQ deployment publicly accessible. See [GitHub's visibility rules](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private).
 
 ## Authentication choices
 
@@ -53,6 +53,16 @@ Create an owner-only metadata input with `{descriptor,expectedRevision,baseVersi
   "state": "active"
 }
 ```
+
+### Choose the repository scope
+
+Use the explicit list above to grant access only to named repository IDs. To admit every current and future repository of a single account, select **All repositories** on the GitHub App installation, set `"allRepositoriesForOwner": "example-owner"` on the App descriptor, and set `"repositories": []`. Keep the numeric account and installation IDs. Review the inclusion of private repositories and the chosen webhook permissions before activation. A nonempty list and an owner grant are mutually exclusive. Token credentials still require explicit repositories.
+
+Hookrelay checks the installation ID, account ID, exact login, and GitHub selection before requesting a token for one repository name. GitHub must return that exact name, numeric owner, and only the requested repository with the expected permission. Each reviewed action remains bound to the verified numeric repository ID and name. A transfer, name reuse, suspension, or change to selected repositories can block the next operation. Prepare and activate a new fixed list to return to selected access.
+
+Use `pnpm github:app status -r <descriptor>` to check `allRepositoriesForOwner`. In owner mode, `repositoryNames` is empty because the scope is evaluated on request. Access alone neither enrolls a repository in a management workspace nor installs a webhook. Private fleet enrollment still requires an explicit selection.
+
+### Activate the reviewed scope
 
 Replace illustrative IDs and the fingerprint with reviewed provider observations. Select the exact Worker `baseVersionId` observed serving at 100 percent. It must also be the latest uploaded version because the versioned-secret API copies that version. Deploy code upgrades through the [checked deployment workflow](deployment.md) first; this credential ceremony cannot promote undeployed code. Preparation, staging and deployment require the selected configuration migration names, the tooling revision migration names and the production ledger to agree. This is the owning deployment preflight, not an automatic migration or proof of schema contents. It must bind the selected `EVENTS_DB`, `CF_VERSION_METADATA`, and every named credential used by active descriptors. `verificationOrigin` is the exact HTTPS origin serving that Worker. Its `/management/github-app-key-verification` endpoint must be reachable for the one-use proof; an edge policy that blocks it must be reviewed separately. The endpoint alone cannot create a challenge or reveal keys.
 
@@ -121,7 +131,8 @@ Cloudflare limits were checked through its documentation tooling on 2026-11-10. 
 | Operation or resource | Reproducible local result or estimate | Platform consequence |
 | --- | --- | --- |
 | New repository authority, one App installation and capability | Two GitHub requests and six D1 statements in the synthetic Node/SQLite workflow | Installation verification and an exact-repository mint; no blanket installation token |
-| Warm authority read within its validity window | No GitHub request and four D1 statements for the same fixture | Cached material never extends the authority deadline |
+| Warm fixed-list authority read within its validity window | No GitHub request and four D1 statements for the same fixture | Cached material never extends the authority deadline |
+| Owner scope, fresh lookup of an existing repository | Two GitHub requests and five D1 statements in the synthetic operator workflow | The runtime reuses the grant for reads within a single request after checking its deadline, cooldown, and local authority. A new lookup verifies the installation and mints a single-repository token again. |
 | Fresh effect revalidation with an existing authority row | Two GitHub requests and five D1 statements for the same fixture | Every write still verifies before dispatch; one explicit 401 remint can add another verification cycle |
 | Complete management setup | The successful plan and apply fixture each stays within a budget of 50 prepared D1 statements; extra failures and reconciliation can add work | Prepared statements are a conservative counting method, not billed reads or deployed query usage; a D1 batch counts as one invocation query |
 | RSA JWT signing | Approximately 0.7 ms process CPU per import/sign in a generated 2048-bit RSA, 100-operation Node 24 arm64 sample | Local CPU evidence only; deployed Worker signing, fingerprinting, JSON and database-response CPU remain unverified against Free's 10 ms limit |

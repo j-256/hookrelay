@@ -291,6 +291,7 @@ export async function recordGitHubAuthAuthority(
     repositoryId: number
     capability: GitHubHookCapability
     expectedGeneration: number
+    repositoryFullName?: string
     digest: string
     state: 'allowed' | 'denied'
     validUntil: number
@@ -306,7 +307,7 @@ export async function recordGitHubAuthAuthority(
     throw new GitHubAuthError('validation')
   const rows = await githubAuthQuery<GitHubAuthorityRow>(
     query,
-    `UPDATE github_auth_authority SET generation=CASE WHEN digest=? AND state=? THEN generation ELSE generation+1 END,revision=?,key_revision=?,state=?,digest=?,observed_at=?,valid_until=?,write_id=?
+    `UPDATE github_auth_authority SET generation=CASE WHEN digest=? AND state=? THEN generation ELSE generation+1 END,revision=?,key_revision=?,state=?,digest=?,observed_at=?,valid_until=?,write_id=?,repository_full_name=?
     WHERE descriptor_id=? AND repository_id=? AND capability=? AND generation=? AND EXISTS(SELECT 1 FROM github_auth_descriptors WHERE id=? AND revision=? AND key_revision=? AND json_extract(metadata_json,'$.state')='active') RETURNING *`,
     [
       input.digest,
@@ -318,6 +319,7 @@ export async function recordGitHubAuthAuthority(
       now,
       input.validUntil,
       crypto.randomUUID(),
+      input.repositoryFullName ?? null,
       input.descriptor.id,
       input.repositoryId,
       input.capability,
@@ -356,7 +358,10 @@ export function githubAuthFencePredicate(
 ) {
   return {
     sql: `EXISTS(SELECT 1 FROM github_auth_descriptors d JOIN github_auth_authority a ON a.descriptor_id=d.id WHERE d.id=? AND d.revision=? AND d.key_revision=? AND json_extract(d.metadata_json,'$.state')='active'
-    AND EXISTS(SELECT 1 FROM json_each(d.metadata_json,'$.managementWorkspaces') WHERE value=?) AND EXISTS(SELECT 1 FROM json_each(d.metadata_json,'$.repositories') WHERE json_extract(value,'$.id')=? AND json_extract(value,'$.fullName')=?)
+    AND EXISTS(SELECT 1 FROM json_each(d.metadata_json,'$.managementWorkspaces') WHERE value=?)
+    AND (EXISTS(SELECT 1 FROM json_each(d.metadata_json,'$.repositories') WHERE json_extract(value,'$.id')=? AND json_extract(value,'$.fullName')=?)
+      OR (json_extract(d.metadata_json,'$.mode')='app' AND json_extract(d.metadata_json,'$.installationId')=?
+        AND a.repository_full_name=? AND substr(a.repository_full_name,1,instr(a.repository_full_name,'/')-1)=json_extract(d.metadata_json,'$.allRepositoriesForOwner')))
     AND EXISTS(SELECT 1 FROM json_each(d.metadata_json,'$.capabilities') WHERE value=? OR (?='repository-hooks-read' AND value='repository-hooks-write')) AND a.repository_id=? AND a.capability=? AND a.generation=? AND a.state='allowed' AND a.revision=d.revision AND a.key_revision=d.key_revision ${freshness === 'required' ? 'AND a.valid_until>?' : ''})`,
     params: [
       fence.descriptorId,
@@ -364,6 +369,8 @@ export function githubAuthFencePredicate(
       fence.keyRevision,
       fence.workspaceId,
       fence.repositoryId,
+      fence.repositoryFullName,
+      fence.installationId,
       fence.repositoryFullName,
       fence.capability,
       fence.capability,

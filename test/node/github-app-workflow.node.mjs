@@ -24,7 +24,7 @@ import { resolveGitHubAuth } from '../../src/lib/github-auth.ts'
 import { invalidateGitHubAuthAuthority } from '../../src/configuration/github-auth.ts'
 import { signGitHubAppJwt } from '../../src/lib/github-app-token.ts'
 
-test('guided local preparation survives lost staging, deployment and hook acknowledgements without duplicating effects', async () => {
+for (const ownerScope of [false, true]) test(`${ownerScope ? 'Owner' : 'Fixed'} scope survives lost staging, deployment and hook acknowledgements without duplicating effects`, async () => {
   const root = await mkdtemp(join(tmpdir(), 'hookrelay-app-workflow-'))
   const db = new DatabaseSync(':memory:')
   try {
@@ -97,7 +97,9 @@ test('guided local preparation survives lost staging, deployment and hook acknow
       accountId: 50,
       keySecretName: 'GITHUB_APP_WORKFLOW',
       fingerprint: material.fingerprint,
-      repositories: [{ id: 101, fullName: 'example/repository', ownerId: 50, private: true }],
+      ...(ownerScope
+        ? { allRepositoriesForOwner: 'example', repositories: [] }
+        : { repositories: [{ id: 101, fullName: 'example/repository', ownerId: 50, private: true }] }),
       managementWorkspaces: ['alpha'],
       capabilities: ['repository-hooks-read', 'repository-hooks-write'],
       state: 'active',
@@ -135,14 +137,20 @@ test('guided local preparation survives lost staging, deployment and hook acknow
         return Response.json({
           id: 7,
           app_id: 42,
-          account: { id: 50 },
+          account: { id: 50, login: 'example' },
+          repository_selection: 'all',
           permissions: { repository_hooks: 'write' },
           suspended_at: null,
         })
       if (path.endsWith('/access_tokens')) {
         const body = JSON.parse(init.body)
+        if (ownerScope) {
+          assert.deepEqual(body.repositories, ['repository'])
+          assert.equal(body.repository_ids, undefined)
+        }
         return Response.json({
           token: 'synthetic-workflow-installation-token',
+          repository_selection: 'selected',
           expires_at: new Date(Date.now() + 3600000).toISOString(),
           permissions: body.permissions,
           repositories: [
@@ -150,6 +158,9 @@ test('guided local preparation survives lost staging, deployment and hook acknow
           ],
         })
       }
+      if (path === '/repos/example/repository') return Response.json({
+        id: 101, full_name: 'example/repository', private: true, owner: { id: 50 }, archived: false, fork: false,
+      })
       if (path.endsWith('/pings')) {
         state.pinged = true
         return new Response(null, { status: 204 })
@@ -259,6 +270,11 @@ test('guided local preparation survives lost staging, deployment and hook acknow
         },
       },
     )
+    if (ownerScope) {
+      assert.equal(auth.admittedRepositories('example/future'), true)
+      assert.equal(auth.admittedRepositories('elsewhere/future'), false)
+      assert.equal((await auth.repository('example/repository')).visibility, 'PRIVATE')
+    }
     const originalRequest = {
       operation: 'create',
       repo: 'example/repository',
@@ -321,10 +337,10 @@ test('guided local preparation survives lost staging, deployment and hook acknow
     await resolveGitHubAuth({ ...request, phase: 'effect' })
     assert.deepEqual(
       costs.map((row) => row.providerRequests),
-      [2, 0, 2],
+      ownerScope ? [2, 2, 2] : [2, 0, 2],
     )
     assert.ok(costs[0].d1Requests <= 6, 'Cold authority work must fit its D1 request budget')
-    assert.ok(costs[1].d1Requests <= 4, 'Warm authority work must fit its D1 request budget')
+    assert.ok(costs[1].d1Requests <= (ownerScope ? 5 : 4), 'Warm authority work must fit its D1 request budget')
     const cpuStart = process.cpuUsage()
     for (let i = 0; i < 100; i++) await signGitHubAppJwt(material.privateKey, 42, Date.now())
     const cpu = process.cpuUsage(cpuStart)

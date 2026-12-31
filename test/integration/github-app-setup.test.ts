@@ -13,6 +13,7 @@ import {
 } from '../../src/management/github-setup'
 import { readGitHubRepositoryHooks } from '../../src/management/lifecycle-github'
 import { githubAppKeyFingerprint } from '../../src/lib/github-app-token'
+import { assertGitHubAuthFence } from '../../src/configuration/github-auth'
 import { resolveGitHubAuth } from '../../src/lib/github-auth'
 import type { Env } from '../../src/index'
 import type { GitHubAuthDescriptor } from '../../src/lib/github-app-contract'
@@ -38,6 +39,8 @@ let outage: boolean
 let revokeBeforeEffect: boolean
 let localGrant: boolean
 let authMode: 'app' | 'token'
+let selection: 'all' | 'selected'
+let repositoryId: number
 beforeAll(async () => {
   await applyD1Migrations(env.EVENTS_DB, env.TEST_MIGRATIONS!)
   const pair = (await crypto.subtle.generateKey(
@@ -71,6 +74,8 @@ beforeEach(async () => {
   outage = false
   revokeBeforeEffect = false
   localGrant = true
+  selection = 'all'
+  repositoryId = 101
   descriptor = {
     id: 'provider-app',
     revision: 1,
@@ -131,7 +136,8 @@ beforeEach(async () => {
           : {
               id: 7,
               app_id: 42,
-              account: { id: 50 },
+              account: { id: 50, login: 'owner' },
+              repository_selection: selection,
               permissions: { repository_hooks: 'write' },
               suspended_at: null,
             },
@@ -139,12 +145,17 @@ beforeEach(async () => {
       )
     if (url.pathname.endsWith('/access_tokens')) {
       minted++
-      expect(JSON.parse(String(init?.body)).repository_ids).toEqual([101])
+      const body = JSON.parse(String(init?.body))
+      if (authMode === 'app' && descriptor.mode === 'app' && descriptor.allRepositoriesForOwner) {
+        expect(body.repositories).toEqual(['repo'])
+        expect(body.repository_ids).toBeUndefined()
+      } else expect(body.repository_ids).toEqual([101])
       return Response.json({
         token: 'synthetic-app-token-' + minted,
+        repository_selection: 'selected',
         expires_at: new Date(Date.now() + 90000).toISOString(),
         permissions: JSON.parse(String(init?.body)).permissions,
-        repositories: [{ id: 101, full_name: 'owner/repo', private: true, owner: { id: 50 } }],
+        repositories: [{ id: repositoryId, full_name: 'owner/repo', private: true, owner: { id: 50 } }],
       })
     }
     if (url.pathname === '/repos/owner/repo') return Response.json({ id: 101, full_name: 'owner/repo', owner: { id: 50 }, private: true })
@@ -186,11 +197,50 @@ async function plan() {
     sinks: ['phone'],
   })
 }
-describe.each(['app', 'token'] as const)('%s reviewed setup', (mode) => {
-  beforeEach(async () => {
-    authMode = mode
-    if (mode === 'app') await app()
+async function setupMode(mode: 'app' | 'token' | 'owner') {
+  authMode = mode === 'owner' ? 'app' : mode
+  if (mode === 'owner' && descriptor.mode === 'app')
+    descriptor = { ...descriptor, repositories: [], allRepositoriesForOwner: 'owner' }
+  if (authMode === 'app') await app()
+}
+describe('all repositories for one owner', () => {
+  beforeEach(() => setupMode('owner'))
+  it('checks the owner for each new inventory and uses one read token per request', async () => {
+    const inventory = (repository: string) => readGitHubRepositoryHooks(runtime, principal, { ...context, repository, page: 1 })
+    await expect(inventory('elsewhere/repo')).rejects.toMatchObject({ code: 'denied' })
+    expect(fetch).not.toHaveBeenCalled()
+    await expect(inventory('owner/repo')).resolves.toMatchObject({ repositoryId: 101 })
+    expect(minted).toBe(1)
+    selection = 'selected'
+    await expect(inventory('owner/repo')).rejects.toMatchObject({ code: 'denied' })
+    expect(minted).toBe(1)
+    expect(creates).toBe(0)
   })
+  it('binds a dynamic lease to the exact name, repository ID, and installation', async () => {
+    const { fence } = await resolveGitHubAuth({
+      query, selection: { mode: 'app', descriptorId: descriptor.id },
+      workspaceId: 'alpha', callerId: 'reader', repositoryFullName: 'owner/repo',
+      capability: 'repository-hooks-read', phase: 'read', loadPrivateKey: async () => privateKey,
+    })
+    await assertGitHubAuthFence(query, fence)
+    for (const change of [{ repositoryFullName: 'owner/other' }, { repositoryId: 102 }, { installationId: 8 }])
+      await expect(assertGitHubAuthFence(query, { ...fence, ...change })).rejects.toMatchObject({ code: 'conflict' })
+  })
+  it('blocks a reviewed install if the name is reused for another repository', async () => {
+    const review = await plan()
+    repositoryId++
+    await expect(applyGitHubSetup(runtime, principal, { ...context, planId: review.planId })).rejects.toMatchObject({ code: 'conflict' })
+    expect(creates).toBe(0)
+  })
+  it('refuses setup after the installation switches to selected repositories', async () => {
+    const review = await plan()
+    selection = 'selected'
+    await expect(applyGitHubSetup(runtime, principal, { ...context, planId: review.planId })).rejects.toThrow()
+    expect(creates).toBe(0)
+  })
+})
+describe.each(['app', 'token', 'owner'] as const)('%s reviewed setup', (mode) => {
+  beforeEach(() => setupMode(mode))
   it('installs one signed receiver with private credentials excluded from the public contract', async () => {
     const review = await plan()
     const applied = await applyGitHubSetup(runtime, principal, {

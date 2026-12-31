@@ -30,7 +30,7 @@ export interface GitHubFleetDiscovery {
 }
 
 export interface GitHubFleetDiscoveryOptions {
-  admittedRepositories?: ReadonlySet<string>
+  admittedRepositories?: ReadonlySet<string> | ((fullName: string) => boolean)
   requiredRepositories?: ReadonlySet<string>
   privateRepositories?: ReadonlySet<string>
   progress?: GitHubFleetProgress
@@ -197,7 +197,10 @@ export async function discoverGitHubFleet(
       continue
     }
 
-    if (options.admittedRepositories && ![...options.admittedRepositories].some(repo => repo.toLowerCase() === remoteRepo.toLowerCase())) {
+    const admitted = options.admittedRepositories
+    if (admitted && !(typeof admitted === 'function'
+      ? admitted(remoteRepo)
+      : [...admitted].some(repo => repo.toLowerCase() === remoteRepo.toLowerCase()))) {
       if ([...(options.requiredRepositories ?? [])].some(repo => repo.toLowerCase() === remoteRepo.toLowerCase()))
         blockers.push(`${remoteRepo}: required repository is outside selected authentication scope`)
       else exclusions.push({ child, reason: 'outside selected authentication scope' })

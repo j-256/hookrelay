@@ -46,6 +46,9 @@ it('rejects raw credentials and ambiguous or empty App scopes in metadata', () =
   for (const input of [
     { ...descriptor, privateKey: 'canary' },
     { ...descriptor, repositories: [] },
+    { ...descriptor, allRepositoriesForOwner: 'example' },
+    { ...descriptor, repositories: [], allRepositoriesForOwner: '*' },
+    { ...descriptor, repositories: [], allRepositoriesForOwner: 'example/another' },
     { ...descriptor, mode: 'unknown' },
     { ...descriptor, managementWorkspaces: [] },
   ])
@@ -58,6 +61,9 @@ it('shares observed manual-token cooldown across descriptors that use the same c
     mode: 'token',
     tokenSecretName: 'GITHUB_MANUAL_A',
   })
+  expect(githubAuthDescriptorSchema.safeParse({
+    ...first, allRepositoriesForOwner: 'example', repositories: [],
+  }).success).toBe(false)
   expect(githubAuthDescriptorSchema.safeParse({
     ...first, tokenSecretName: 'INGRESS_RECOVERY_KEYS',
   }).success).toBe(false)
