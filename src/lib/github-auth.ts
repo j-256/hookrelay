@@ -15,6 +15,7 @@ import {
 import {
   GITHUB_APP_LIMITS,
   GitHubAuthError,
+  GitHubRepositoryAccessError,
   githubAuthId,
   admitsGitHubRepository,
   type GitHubAuthLease,
@@ -198,7 +199,6 @@ async function resolveGitHubAuthLease(
   stats.keyRevision = descriptor.keyRevision
   const capability = input.capability
   if (
-    !admitsGitHubRepository(descriptor, input.repositoryFullName) ||
     !descriptor.managementWorkspaces.includes(input.workspaceId) ||
     !(
       descriptor.capabilities.includes(capability) ||
@@ -207,6 +207,8 @@ async function resolveGitHubAuthLease(
     )
   )
     throw new GitHubAuthError('denied')
+  if (!admitsGitHubRepository(descriptor, input.repositoryFullName))
+    throw new GitHubRepositoryAccessError('outside_scope')
   const quotaKey = await githubAuthQuotaKey(descriptor)
   await assertGitHubAuthCooldown(input.query, quotaKey, clock())
   const observedAt = clock()

@@ -56,6 +56,13 @@ export class GitHubAuthError extends Error {
   }
 }
 
+export class GitHubRepositoryAccessError extends GitHubAuthError {
+  constructor(readonly reason: 'outside_scope' | 'repository_unavailable') {
+    super('denied', null, reason === 'repository_unavailable' ? 'installation_token' : undefined,
+      reason === 'repository_unavailable' ? 422 : undefined)
+  }
+}
+
 export function githubAuthSecretName(descriptor:GitHubAuthDescriptor):string {
   if(descriptor.mode==='app')return descriptor.keySecretName
   if(descriptor.mode==='token')return descriptor.tokenSecretName
