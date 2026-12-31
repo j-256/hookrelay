@@ -16,10 +16,12 @@ import {
   GITHUB_APP_LIMITS,
   GitHubAuthError,
   githubAuthId,
+  admitsGitHubRepository,
   type GitHubAuthLease,
 } from './github-app-contract'
 import {
   mintGitHubInstallationToken,
+  resolveOwnerRepository,
   githubHookPermissions,
   verifyGitHubInstallation,
   readGitHubAppJson,
@@ -28,6 +30,16 @@ import { fetchGitHubWithDeadline } from './github-http'
 import { githubRetryAt } from './github-rate-limit'
 
 export { githubAuthDescriptorSchema, GitHubAuthError } from './github-app-contract'
+export function githubAuthQuotaKey(descriptor: GitHubAuthDescriptor) {
+  return configurationDigest(
+    descriptor.mode === 'app'
+      ? ['github-app', descriptor.appId, descriptor.installationId]
+      : descriptor.mode === 'token'
+        ? ['github-token', descriptor.fingerprint]
+        : ['github-gh', descriptor.id],
+  )
+}
+
 export async function githubAuthIdentity(
   descriptor: GitHubAuthDescriptor,
   generation: number,
@@ -45,13 +57,7 @@ export async function githubAuthIdentity(
       repositoryId,
       capability,
     }),
-    quotaKey: await configurationDigest(
-      descriptor.mode === 'app'
-        ? ['github-app', descriptor.appId, descriptor.installationId]
-        : descriptor.mode === 'token'
-          ? ['github-token', descriptor.fingerprint]
-          : ['github-gh', descriptor.id],
-    ),
+    quotaKey: await githubAuthQuotaKey(descriptor),
   }
 }
 
@@ -168,6 +174,13 @@ export async function resolveGitHubAuth(input: GitHubAuthResolveInput): Promise<
     } catch {}
   }
 }
+async function authorityError(query: ConfigurationQuery, quotaKey: string, error: unknown, now: number) {
+  if (!(error instanceof GitHubAuthError)) return new GitHubAuthError('unavailable')
+  if (error.code !== 'rate_limited') return error
+  const retryAt = await recordGitHubAuthCooldown(query, quotaKey, error.retryAt ?? now + GITHUB_APP_LIMITS.AUTHORITY_AGE_MS, now)
+  return new GitHubAuthError('rate_limited', retryAt, error.providerStage, error.providerStatus)
+}
+
 async function resolveGitHubAuthLease(
   input: GitHubAuthResolveInput,
   stats: { revision: number | null; keyRevision: number | null },
@@ -183,13 +196,9 @@ async function resolveGitHubAuthLease(
   const descriptor = await readGitHubAuthDescriptor(input.query, input.selection)
   stats.revision = descriptor.revision
   stats.keyRevision = descriptor.keyRevision
-  const repository = descriptor.repositories.find(
-    (repo) => repo.fullName === input.repositoryFullName,
-  )
   const capability = input.capability
   if (
-    !repository ||
-    ['.', '..'].includes(repository.fullName.split('/')[1]!) ||
+    !admitsGitHubRepository(descriptor, input.repositoryFullName) ||
     !descriptor.managementWorkspaces.includes(input.workspaceId) ||
     !(
       descriptor.capabilities.includes(capability) ||
@@ -198,16 +207,24 @@ async function resolveGitHubAuthLease(
     )
   )
     throw new GitHubAuthError('denied')
-  const scope = await githubAuthIdentity(
-    descriptor,
-    0,
-    input.workspaceId,
-    input.callerId,
-    repository.id,
-    capability,
-  )
-  await assertGitHubAuthCooldown(input.query, scope.quotaKey, clock())
+  const quotaKey = await githubAuthQuotaKey(descriptor)
+  await assertGitHubAuthCooldown(input.query, quotaKey, clock())
   const observedAt = clock()
+  let ownerGrant: Awaited<ReturnType<typeof resolveOwnerRepository>> | undefined
+  if (descriptor.mode === 'app' && descriptor.allRepositoriesForOwner) {
+    if (!input.loadPrivateKey) throw new GitHubAuthError('unavailable')
+    try {
+      ownerGrant = await resolveOwnerRepository({
+        ...descriptor, privateKey: await input.loadPrivateKey(descriptor), capability,
+        now: clock, fetch: input.fetch, remainingBudgetMs: input.remainingBudgetMs,
+        signal: input.signal, onProviderRequest: input.onProviderRequest,
+      }, input.repositoryFullName)
+    } catch (error) {
+      throw await authorityError(input.query, quotaKey, error, clock())
+    }
+  }
+  const repository = ownerGrant?.repository ?? descriptor.repositories.find(repo => repo.fullName === input.repositoryFullName)
+  if (!repository) throw new GitHubAuthError('denied')
   const before = await readGitHubAuthAuthority(input.query, descriptor, repository.id, capability)
   let token: string
   let tokenExpiresAt = clock() + GITHUB_APP_LIMITS.AUTHORITY_AGE_MS
@@ -215,6 +232,7 @@ async function resolveGitHubAuthLease(
   let cacheGeneration = before.generation
   let appIdentity: Awaited<ReturnType<typeof githubAuthIdentity>> | undefined
   let fresh =
+    !!ownerGrant ||
     input.phase === 'effect' ||
     input.refreshToken === true ||
     before.state !== 'allowed' ||
@@ -223,19 +241,12 @@ async function resolveGitHubAuthLease(
   try {
     if (descriptor.mode === 'app') {
       if (!input.loadPrivateKey) throw new GitHubAuthError('unavailable')
-      const privateKey = await input.loadPrivateKey(descriptor)
-      const request = {
-        ...descriptor,
-        privateKey,
-        repositories: [repository],
-        capability,
-        now: clock,
-        fetch: input.fetch,
-        remainingBudgetMs: input.remainingBudgetMs,
-        signal: input.signal,
-        onProviderRequest: input.onProviderRequest,
+      const request = ownerGrant ? null : {
+        ...descriptor, privateKey: await input.loadPrivateKey(descriptor), repositories: [repository], capability,
+        now: clock, fetch: input.fetch, remainingBudgetMs: input.remainingBudgetMs,
+        signal: input.signal, onProviderRequest: input.onProviderRequest,
       }
-      const installation = fresh ? await verifyGitHubInstallation(request) : null
+      const installation = ownerGrant?.installation ?? (fresh && request ? await verifyGitHubInstallation(request) : null)
       if (installation) {
         // Token validation pins these permissions; CAS must confirm the predicted generation
         digest = await configurationDigest({
@@ -254,14 +265,14 @@ async function resolveGitHubAuthLease(
         repository.id,
         capability,
       )
-      const minted = await mintGitHubInstallationToken({
+      const minted = request ? await mintGitHubInstallationToken({
         ...request,
         authorityIdentity: await configurationDigest({
           authorityIdentity: appIdentity.authorityIdentity,
           observationDigest: digest,
         }),
         cache: fresh ? 'refresh' : true,
-      })
+      }) : ownerGrant!
       token = minted.token
       tokenExpiresAt = minted.expiresAt
     } else {
@@ -327,19 +338,9 @@ async function resolveGitHubAuthLease(
       fresh = true
     }
   } catch (error) {
-    let reportedError = error
-    if (error instanceof GitHubAuthError && error.code === 'rate_limited') {
-      const retryAt = await recordGitHubAuthCooldown(
-        input.query,
-        scope.quotaKey,
-        error.retryAt ?? clock() + GITHUB_APP_LIMITS.AUTHORITY_AGE_MS,
-        clock(),
-      )
-      reportedError = new GitHubAuthError('rate_limited', retryAt, error.providerStage, error.providerStatus)
-    }
+    const reportedError = await authorityError(input.query, quotaKey, error, clock())
     if (fresh) await invalidateGitHubAuthAuthority(input.query, descriptor.id)
-    if (reportedError instanceof GitHubAuthError) throw reportedError
-    throw new GitHubAuthError('unavailable')
+    throw reportedError
   }
   if (!digest) throw new GitHubAuthError('unavailable')
   const now = clock()
@@ -352,6 +353,7 @@ async function resolveGitHubAuthLease(
     ? await recordGitHubAuthAuthority(input.query, {
         descriptor,
         repositoryId: repository.id,
+        repositoryFullName: repository.fullName,
         capability,
         expectedGeneration: before.generation,
         digest,
@@ -383,5 +385,5 @@ async function resolveGitHubAuthLease(
     repository.id,
     capability,
   )
-  return { token, validUntil, generation: authority.generation, fence, ...identity }
+  return { token, validUntil, generation: authority.generation, fence, repository, ownerScoped: !!ownerGrant, ...identity }
 }

@@ -240,7 +240,7 @@ it('uses native hook-administration evidence without inventing a human viewer ro
   }finally {await rm(root,{recursive:true,force:true})}
 })
 
-it.each(['app','token'])('excludes unrelated checkouts before %s metadata but blocks selected or managed authority gaps',async mode=>{
+it.each(['app','token','owner'])('excludes unrelated checkouts before %s metadata but blocks selected or managed authority gaps',async mode=>{
   const root=await mkdtemp(join(tmpdir(),'hookrelay-scoped-discovery-'))
   try {
     for(const child of ['allowed','unrelated'])await mkdir(join(root,child))
@@ -250,7 +250,7 @@ it.each(['app','token'])('excludes unrelated checkouts before %s metadata but bl
       return args.includes('--show-toplevel')?args[1]!: 'https://github.com/owner/'+args[1]!.split('/').at(-1)+'.git'
     }
     const config={
-      admittedRepositories:new Set(['owner/allowed']),
+      admittedRepositories:mode === 'owner' ? (name:string) => name === 'owner/allowed' : new Set(['owner/allowed']),
       requiredRepositories:new Set(['owner/allowed']),
       readRepositoryMetadata:async(repo:string)=>{
         reads.push(repo)

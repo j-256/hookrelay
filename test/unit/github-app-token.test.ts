@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest'
 import {
   githubAppKeyFingerprint,
   evictGitHubInstallationToken,
+  resolveOwnerRepository,
   mintGitHubInstallationToken,
   signGitHubAppJwt,
   verifyGitHubInstallation,
@@ -40,6 +41,7 @@ beforeAll(async () => {
 })
 const response = (overrides = {}) => ({
   token: 'synthetic-token',
+  repository_selection: 'selected',
   expires_at: new Date(now + 3600000).toISOString(),
   permissions: { repository_hooks: 'write' },
   repositories: [repo],
@@ -109,6 +111,7 @@ describe('native App token protocol', () => {
     const base = await request(fetcher)
     expect((await mintGitHubInstallationToken(base)).token).toBe('synthetic-token')
     for (const extra of [
+      { repository_selection: 'all' },
       { repositories: [repo, { ...repo, id: 102 }] },
       { permissions: { repository_hooks: 'write', contents: 'read' } },
       { expires_at: new Date(now + 30000).toISOString() },
@@ -312,3 +315,43 @@ it('reports rejected installation-token scope with safe provider context and act
   await expect(verifyGitHubInstallation(base)).rejects.toMatchObject({code:'unavailable',providerStage:'installation',providerStatus:422});
   try { await mintGitHubInstallationToken(base) } catch(error) { expect(String(error)).not.toMatch(/private-provider-body-canary|revoked/) }
 });
+
+describe('single repository grants for an entire owner', () => {
+  async function ownerRequest(fetcher: typeof fetch) {
+    return { ...await request(fetcher), allRepositoriesForOwner: 'example', repositories: [] }
+  }
+  it.each(['other/repository', 'example-extra/repository', 'example/..', 'example/a/b', 'example/*'])(
+    'rejects %s before contacting GitHub', async name => {
+      const fetcher = vi.fn()
+      await expect(resolveOwnerRepository(await ownerRequest(fetcher), name)).rejects.toMatchObject({ code: 'denied' })
+      expect(fetcher).not.toHaveBeenCalled()
+    })
+  it('never falls through to an unrestricted token mint', async () => {
+    const fetcher = vi.fn()
+    await expect(mintGitHubInstallationToken(await ownerRequest(fetcher))).rejects.toMatchObject({ code: 'validation' })
+    expect(fetcher).not.toHaveBeenCalled()
+  })
+  it.each([
+    { account: { id: 51, login: 'example' } },
+    { account: { id: 50, login: 'different' } },
+    { repository_selection: 'selected' },
+    { repository_selection: undefined },
+    { suspended_at: new Date(now).toISOString() },
+  ])('checks installation identity and selection before minting %j', async change => {
+    const fetcher = vi.fn(async () => Response.json({ ...installation, repository_selection: 'all', ...change }))
+    await expect(resolveOwnerRepository(await ownerRequest(fetcher), repo.full_name)).rejects.toMatchObject({ code: 'denied' })
+    expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+  it.each([
+    { repository_selection: 'all' },
+    { repository_selection: undefined },
+    { repositories: [repo, { ...repo, id: 102 }] },
+    { repositories: [{ ...repo, owner: { id: 51 } }] },
+    { repositories: [{ ...repo, full_name: 'example/renamed' }] },
+    { permissions: { repository_hooks: 'write', contents: 'read' } },
+  ])('rejects an unexpected token scope %j', async change => {
+    const fetcher = vi.fn(async () => Response.json(response(change)))
+      .mockResolvedValueOnce(Response.json({ ...installation, repository_selection: 'all' }))
+    await expect(resolveOwnerRepository(await ownerRequest(fetcher), repo.full_name)).rejects.toMatchObject({ code: 'denied' })
+  })
+})

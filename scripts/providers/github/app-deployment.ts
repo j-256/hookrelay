@@ -30,7 +30,7 @@ import {
   readGitHubCredentialPrivateFile,
   type GitHubCredentialRecoveryFile,
 } from './app-private-file'
-import { githubAuthIdentity, recordGitHubAuthResponse } from '../../../src/lib/github-auth'
+import { githubAuthQuotaKey, recordGitHubAuthResponse } from '../../../src/lib/github-auth'
 import { githubRetryAt } from '../../../src/lib/github-rate-limit'
 import { fetchGitHubWithDeadline } from '../../../src/lib/github-http'
 import {
@@ -779,6 +779,7 @@ export async function previewGitHubAppDeployment(
     target: plan.target,
     databaseId: plan.databaseId,
     descriptorId: plan.descriptor.id,
+    allRepositoriesForOwner: plan.descriptor.mode === 'app' ? plan.descriptor.allRepositoriesForOwner : undefined,
     revision: plan.descriptor.revision,
     fingerprint: plan.descriptor.mode !== 'gh' ? plan.descriptor.fingerprint : null,
     baseVersionId: plan.baseVersionId,
@@ -808,6 +809,7 @@ export async function readGitHubAppOperatorStatus(query: ConfigurationQuery, des
     keyRevision: descriptor.keyRevision,
     state: descriptor.state,
     repositoryNames: descriptor.repositories.map((repo) => repo.fullName),
+    allRepositoriesForOwner: descriptor.mode === 'app' ? descriptor.allRepositoriesForOwner : undefined,
     managementWorkspaces: descriptor.managementWorkspaces,
   }
 }
@@ -835,14 +837,7 @@ async function verifyMaterialScope(
   const capability = descriptor.capabilities.includes('repository-hooks-write')
     ? 'repository-hooks-write'
     : 'repository-hooks-read'
-  const { quotaKey } = await githubAuthIdentity(
-    descriptor,
-    0,
-    descriptor.managementWorkspaces[0]!,
-    'cloudflare-operator',
-    descriptor.repositories[0]!.id,
-    capability,
-  )
+  const quotaKey = await githubAuthQuotaKey(descriptor)
   await assertGitHubAuthCooldown(deps.query, quotaKey, Date.now())
   const signal = AbortSignal.timeout(GITHUB_APP_LIMITS.REQUEST_MS)
   const fetcher: typeof fetch = async (url, init) => {

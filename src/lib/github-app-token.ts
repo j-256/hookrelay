@@ -6,6 +6,8 @@ import {
   GitHubAuthError,
   githubProviderId,
   githubRepository,
+  githubRepositoryName,
+  githubOwner,
   githubHookCapability,
   type GitHubHookCapability,
 } from './github-app-contract'
@@ -131,6 +133,7 @@ export type GitHubInstallationVerification = {
   appId: number
   installationId: number
   accountId: number
+  allRepositoriesForOwner?: string
   privateKey: string
   fingerprint: string
   repositories: z.infer<typeof githubRepository>[]
@@ -163,11 +166,13 @@ const permissionsSchema = z
 const installationSchema = z.object({
   id: githubProviderId,
   app_id: githubProviderId,
-  account: z.object({ id: githubProviderId }),
+  account: z.object({ id: githubProviderId, login: githubOwner.optional() }),
+  repository_selection: z.string().optional(),
   permissions: permissionsSchema,
   suspended_at: z.iso.datetime({ offset: true }).nullable(),
 })
 const tokenSchema = z.object({
+  repository_selection: z.string().optional(),
   token: z
     .string()
     .min(1)
@@ -191,14 +196,14 @@ const scopeSchema = z.object({
   appId: githubProviderId,
   installationId: githubProviderId,
   accountId: githubProviderId,
+  allRepositoriesForOwner: githubOwner.optional(),
   fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   repositories: z
     .array(githubRepository)
-    .min(1)
     .max(LIMITS.REPOSITORIES)
     .refine((rows) => new Set(rows.map((row) => row.id)).size === rows.length),
   capability: githubHookCapability,
-})
+}).refine(scope => (scope.allRepositoriesForOwner !== undefined) === (scope.repositories.length === 0))
 const requiredPermission = (capability: GitHubHookCapability) =>
   capability === 'repository-hooks-write' ? ('write' as const) : ('read' as const)
 export function githubHookPermissions(capability: GitHubHookCapability): GitHubInstallationToken['permissions'] {
@@ -211,7 +216,7 @@ async function validate(input: GitHubInstallationVerification) {
   )
     throw new GitHubAuthError('validation')
 }
-async function request(input: GitHubInstallationVerification, token: boolean) {
+async function request(input: GitHubInstallationVerification, token?: { repositories: [string] } | { repository_ids: number[] }) {
   const providerStage = token ? 'installation_token' : 'installation'
   const budget = Math.min(LIMITS.REQUEST_MS, input.remainingBudgetMs?.() ?? LIMITS.REQUEST_MS)
   if (!Number.isFinite(budget) || budget <= 0) throw new GitHubAuthError('not_sent')
@@ -242,7 +247,7 @@ async function request(input: GitHubInstallationVerification, token: boolean) {
         ...(token
           ? {
               body: JSON.stringify({
-                repository_ids: input.repositories.map((row) => row.id).sort((a, b) => a - b),
+                ...token,
                 permissions: githubHookPermissions(input.capability),
               }),
             }
@@ -265,13 +270,15 @@ export async function verifyGitHubInstallation(
   input: GitHubInstallationVerification,
 ): Promise<GitHubInstallationObservation> {
   await validate(input)
-  const parsed = installationSchema.safeParse(await request(input, false))
+  const parsed = installationSchema.safeParse(await request(input))
   if (!parsed.success) throw new GitHubAuthError('unavailable')
   const value = parsed.data
   if (
     value.id !== input.installationId ||
     value.app_id !== input.appId ||
     value.account.id !== input.accountId ||
+    (input.allRepositoriesForOwner !== undefined &&
+      (value.account.login !== input.allRepositoriesForOwner || value.repository_selection !== 'all')) ||
     value.suspended_at ||
     !value.permissions.repository_hooks ||
     (requiredPermission(input.capability) === 'write' &&
@@ -285,6 +292,41 @@ export async function verifyGitHubInstallation(
     permissions: value.permissions,
   }
 }
+function checkedToken(input: GitHubInstallationVerification, response: unknown) {
+  const parsed = tokenSchema.safeParse(response)
+  if (!parsed.success) throw new GitHubAuthError('unavailable')
+  const value = parsed.data
+  const expiry = Date.parse(value.expires_at)
+  const current = (input.now ?? Date.now)()
+  if (
+    (value.repository_selection !== undefined && value.repository_selection !== 'selected') ||
+    expiry <= current + LIMITS.TOKEN_MARGIN_MS ||
+    expiry > current + LIMITS.TOKEN_LIFETIME_MS ||
+    value.permissions.repository_hooks !== requiredPermission(input.capability) ||
+    Object.entries(value.permissions).some(
+      ([name, level]) =>
+        name !== 'repository_hooks' && !(name === 'metadata' && level === 'read'),
+    )
+  ) throw new GitHubAuthError('denied')
+  return { value, expiry }
+}
+
+// Resolve each name with a single-repository token, without ever requesting installation-wide access
+export async function resolveOwnerRepository(input: GitHubInstallationVerification, fullName: string) {
+  if (!input.allRepositoriesForOwner || !githubRepositoryName.safeParse(fullName).success ||
+    !fullName.startsWith(input.allRepositoriesForOwner + '/')) throw new GitHubAuthError('denied')
+  const installation = await verifyGitHubInstallation(input)
+  const { value, expiry } = checkedToken(input, await request(input, { repositories: [fullName.split('/')[1]!] }))
+  const repo = value.repositories[0]!
+  if (value.repository_selection !== 'selected' || value.repositories.length !== 1 ||
+      repo.owner.id !== input.accountId || repo.full_name !== fullName)
+    throw new GitHubAuthError('denied')
+  return {
+    installation, token: value.token, expiresAt: expiry,
+    repository: { id: repo.id, fullName, ownerId: repo.owner.id, private: repo.private },
+  }
+}
+
 const caches = new WeakMap<
   typeof fetch,
   Map<string, { result?: GitHubInstallationToken; pending?: Promise<GitHubInstallationToken> }>
@@ -309,6 +351,7 @@ export async function mintGitHubInstallationToken(
   input: GitHubTokenRequest,
 ): Promise<GitHubInstallationToken> {
   await validate(input)
+  if (!input.repositories.length) throw new GitHubAuthError('validation')
   if (input.cache !== false && (
     typeof input.authorityIdentity !== 'string' || !/^[a-f0-9]{64}$/.test(input.authorityIdentity)
   ))
@@ -342,19 +385,10 @@ export async function mintGitHubInstallationToken(
     }
   }
   const mint = async (): Promise<GitHubInstallationToken> => {
-    const parsed = tokenSchema.safeParse(await request(input, true))
-    if (!parsed.success) throw new GitHubAuthError('unavailable')
-    const value = parsed.data
-    const expiry = Date.parse(value.expires_at)
-    const current = (input.now ?? Date.now)()
+    const { value, expiry } = checkedToken(input, await request(input, {
+      repository_ids: input.repositories.map(row => row.id).sort((a, b) => a - b),
+    }))
     if (
-      expiry <= current + LIMITS.TOKEN_MARGIN_MS ||
-      expiry > current + LIMITS.TOKEN_LIFETIME_MS ||
-      value.permissions.repository_hooks !== requiredPermission(input.capability) ||
-      Object.entries(value.permissions).some(
-        ([name, level]) =>
-          name !== 'repository_hooks' && !(name === 'metadata' && level === 'read'),
-      ) ||
       value.repositories.length !== input.repositories.length ||
       new Set(value.repositories.map((repo) => repo.id)).size !== value.repositories.length ||
       value.repositories.some(

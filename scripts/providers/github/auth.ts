@@ -17,6 +17,8 @@ import {
   GitHubAuthError,
   GITHUB_APP_LIMITS,
   githubAuthId,
+  admitsGitHubRepository,
+  githubRepositoryName,
   type GitHubAuthDescriptor,
   type GitHubHookCapability,
   type GitHubAuthLease,
@@ -33,11 +35,7 @@ import {
 
 const GITHUB_API_ORIGIN = 'https://api.github.com'
 
-const repo = z
-  .string()
-  .max(201)
-  .regex(/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+$/)
-  .refine((value) => !['.', '..'].includes(value.split('/')[1]!))
+const repo = githubRepositoryName
 const hookId = z.number().int().positive().safe()
 const body = {
   webhookUrl: z
@@ -101,7 +99,7 @@ export type OperatorGitHubAuthOptions = {
   config?: string
 }
 export type GitHubOperatorAuth = {
-  admittedRepositories?: ReadonlySet<string>
+  admittedRepositories?: ReadonlySet<string> | ((fullName: string) => boolean)
   metadata: {
     mode: OperatorGitHubAuthOptions['mode']
     descriptorId: string | null
@@ -558,11 +556,8 @@ export async function resolveOperatorGitHubAuth(
                 owner: z.object({ id: hookId }),
               })
               .parse(value)
-            const expected = captured?.repositories.find(
-              (repo) => repo.id === current!.fence.repositoryId,
-            )
+            const expected = current.repository
             if (
-              !expected ||
               observed.id !== expected.id ||
               observed.full_name !== expected.fullName ||
               observed.private !== expected.private ||
@@ -652,7 +647,9 @@ export async function resolveOperatorGitHubAuth(
     }
   }
   return {
-    admittedRepositories: captured ? new Set(captured.repositories.map(repo => repo.fullName)) : undefined,
+    admittedRepositories: captured?.mode === 'app' && captured.allRepositoriesForOwner
+      ? name => admitsGitHubRepository(captured, name)
+      : captured ? new Set(captured.repositories.map(repo => repo.fullName)) : undefined,
     metadata: {
       mode: options.mode,
       descriptorId: captured?.id ?? null,

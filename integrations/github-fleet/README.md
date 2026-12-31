@@ -95,6 +95,8 @@ The ordinary workflow is additive and resumable. It does not prune stale routes,
 
 ## Repository and profile selection
 
+An [owner-scoped App](../../docs/github-apps.md#choose-the-repository-scope) admits new checkouts of the configured owner without a descriptor edit. Discovery excludes other owners before requesting metadata. Continue to select private repositories and profiles explicitly.
+
 Repeat `--repo <owner/repo>` to limit new enrollment for a canary. Omit it to select every eligible discovered public repository. Already-managed public repositories remain in the audit scope.
 
 Use `--profiles <comma-separated names>` with explicit repository selectors to enroll a subset:

@@ -9,6 +9,7 @@ import {
   GITHUB_APP_LIMITS,
   GitHubAuthError,
   githubAuthId,
+  admitsGitHubRepository,
 } from '../../../src/lib/github-app-contract'
 import { parseGitHubHookRequest, type GitHubOperatorAuth } from './auth'
 import {
@@ -139,10 +140,12 @@ async function reviewed(query: ConfigurationQuery, auth: GitHubOperatorAuth, inp
     mode: auth.metadata.mode,
     descriptorId: auth.metadata.descriptorId!,
   })
-  const repository = descriptor.repositories.find((repo) => repo.id === row.repository_id)
-  if (!repository || !descriptor.managementWorkspaces.includes(auth.metadata.workspaceId!))
-    conflict()
-  return { review, original, row, repositoryName: repository.fullName }
+  const repositoryName = descriptor.mode === 'app' && descriptor.allRepositoriesForOwner
+    ? original.repo
+    : descriptor.repositories.find(repo => repo.id === row.repository_id)?.fullName
+  if (!repositoryName || !admitsGitHubRepository(descriptor, repositoryName) ||
+      !descriptor.managementWorkspaces.includes(auth.metadata.workspaceId!)) conflict()
+  return { review, original, row, repositoryName }
 }
 export async function previewGitHubHookOperationRecovery(
   query: ConfigurationQuery,
