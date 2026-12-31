@@ -15,7 +15,7 @@ import { readSecret } from '../lib/secret'
 import { assertCurrentManagementGrant, authorizeProvision, type ManagementPrincipal } from './access'
 import { createRuntimeGitHubAuthentication, type RuntimeGitHubAuthentication } from './github-auth'
 import type { ManagementContext } from './contract'
-import { GITHUB_INVENTORY_LIMITS, managementInputs } from './contract'
+import { GITHUB_INVENTORY_LIMITS, githubNodeId, managementInputs } from './contract'
 import { lifecycleInputs, type LifecycleInput } from './lifecycle-contract'
 import type { LifecycleRow } from './lifecycle'
 const conflict=()=>new ConfigurationError('conflict','Owned hook or authority changed; retain the original review and review again')
@@ -57,11 +57,31 @@ async function request(auth:RuntimeGitHubAuthentication,repository:string,suffix
   }
   throw new GitHubAuthError('unavailable')
 }
-async function repository(auth:RuntimeGitHubAuthentication,name:string) {
-  const observed=z.object({id:z.number().int().positive().safe(),full_name:z.string(),owner:z.object({id:z.number().int().positive().safe()}),private:z.boolean()}).parse(await request(auth,name,''))
+async function repositoryIdentity(auth:RuntimeGitHubAuthentication,name:string) {
+  const observed=z.object({node_id:githubNodeId.optional(),id:z.number().int().positive().safe(),full_name:z.string(),owner:z.object({id:z.number().int().positive().safe()}),private:z.boolean()}).parse(await request(auth,name,''))
   if(observed.full_name!==name || (auth.initial && observed.id!==auth.initial.fence.repositoryId)) throw new GitHubAuthError('denied')
-  return observed.id
+  return observed
 }
+async function repository(auth: RuntimeGitHubAuthentication, name: string) {
+  return (await repositoryIdentity(auth, name)).id
+}
+export async function readAuditHooks(auth: RuntimeGitHubAuthentication, name: string) {
+  const { id: repositoryId, node_id: nodeId } = await repositoryIdentity(auth, name)
+  if (!nodeId) throw new GitHubAuthError('unavailable')
+  const hooks: Hook[] = []
+  const schema = githubRepositoryHookSchema.extend({
+    events: z.array(z.string().max(GITHUB_INVENTORY_LIMITS.EVENT_NAME_CHARACTERS).regex(/^(?:[a-z][a-z0-9_-]*|\*)$/)).max(GITHUB_INVENTORY_LIMITS.EVENTS),
+  })
+  for (let page = 1; page <= GITHUB_HOOK_LIMITS.PAGES; page++) {
+    const size = GITHUB_INVENTORY_LIMITS.PAGE_SIZE
+    const items = z.array(schema).max(size).parse(await request(auth, name, `/hooks?per_page=${size}&page=${page}`))
+    hooks.push(...items)
+    if (new Set(hooks.map(item => item.id)).size !== hooks.length) throw new GitHubAuthError('unavailable')
+    if (items.length < size) return { repositoryId, nodeId, hooks, complete: true }
+  }
+  return { repositoryId, nodeId, hooks, complete: false }
+}
+
 export async function readGitHubRepositoryHooks(env: Env, principal: ManagementPrincipal, input: unknown) {
   const fields = managementInputs.github_repository_hooks.parse(input)
   try {

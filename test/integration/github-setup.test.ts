@@ -403,3 +403,75 @@ it('exposes bounded webhook inventory through the authenticated read-only manage
   expect(failed.status).toBe(503)
   expect(await failed.text()).not.toContain('https://private.example/hidden')
 })
+
+function serveRepository() {
+  const handle = vi.mocked(fetch).getMockImplementation()!
+  vi.mocked(fetch).mockImplementation((url, init) =>
+    new URL(String(url)).pathname === '/repos/owner/repo'
+      ? Promise.resolve(Response.json({ id: 12, node_id: 'R_fixture', full_name: 'owner/repo', owner: { id: 13 }, private: false }))
+      : handle(url, init))
+}
+
+const audit = () => result('github_repository_audit', { repository: 'owner/repo' })
+const stars = { name: 'github:owner/repo:stars', events: ['star'], audit: { profile: 'stars', repositoryId: 12, nodeId: 'R_fixture' } }
+
+it('audits exact receivers, omits unrelated hooks and checks identity before profile setup', async () => {
+  serveRepository()
+  expect(await audit()).toMatchObject({ complete: true, routes: [], items: [] })
+  const reviewed = await plan(stars)
+  expect(await result('github_setup_apply', { planId: reviewed.planId })).toMatchObject({ webhookInstalled: true })
+  const installed = hooks[0]!
+  const config = (url: string) => ({ ...installed.config, url })
+  hooks.push({ ...installed, id: 43, config: config('https://other.example/hook/github/' + 'z'.repeat(32)) },
+    { ...installed, id: 44, config: config('https://hooks.example/hook/github/' + 'x'.repeat(32)) },
+    { ...installed, id: 45, config: config(installed.config.url + '?private=1') })
+  capabilities = ['read']
+  const report = await audit()
+  expect(report.nodeId).toBe('R_fixture')
+  expect(report.routes).toMatchObject([{ name: stars.name, configured: true, automatic: true, profile: 'stars' }])
+  expect(report.items).toMatchObject([{ id: 42, target: 'matched', valid: true, resourceId: reviewed.resourceId },
+    { id: 44, target: 'orphan', resourceId: null }, { id: 45, target: 'invalid' }])
+  expect(JSON.stringify(report)).not.toMatch(/private|https:|sha256|signature|secret/i)
+  expect((await call('github_repository_audit', { repository: 'owner/repo', workspaceId: 'other' })).status).toBe(404)
+  expect(requests.filter(row => row.method !== 'GET')).toHaveLength(1)
+})
+
+it('refuses a changed repository or orphan introduced after review before writing routing', async () => {
+  serveRepository()
+  const state = await readConfigurationState(query)
+  for (const audit of [{ ...stars.audit, nodeId: 'R_other' }, { ...stars.audit, repositoryId: 14 }]) {
+    const denied = await call('github_setup_plan', {
+      planId: crypto.randomUUID(), authorityId: state.authorityId, revision: state.revision,
+      resourceId: null, repository: 'owner/repo', sinks: ['phone'], ...stars, audit,
+    })
+    expect(denied.status).toBe(409)
+  }
+  const reviewed = await plan(stars)
+  hooks.push({ id: 9, events: ['star'], active: true, config: {
+    url: 'https://hooks.example/hook/github/' + 'r'.repeat(30), content_type: 'json', insecure_ssl: '0',
+  } })
+  expect((await call('github_setup_apply', { planId: reviewed.planId })).status).toBe(409)
+  expect((await audit()).routes).toEqual([])
+  expect(requests.every(row => row.method === 'GET')).toBe(true)
+})
+
+it('keeps aliases and retired receivers distinct and refuses to infer absence at the inventory limit', async () => {
+  serveRepository()
+  const review = await plan(stars)
+  await result('github_setup_apply', { planId: review.planId })
+  const alias = 's'.repeat(32)
+  const { subscriptionKvKeyForSlug } = await import('../../src/lib/subscription')
+  await env.EVENTS_DB.prepare("INSERT INTO configuration_aliases(namespace,alias_key,resource_id) VALUES('SUBS',?,?)")
+    .bind(await subscriptionKvKeyForSlug(alias), review.resourceId).run()
+  const first = hooks[0]!
+  hooks.push({ ...first, id: 81, config: { ...first.config, url: 'https://hooks.example/hook/github/' + alias } })
+  expect((await audit()).items.map((item: { target: string }) => item.target)).toEqual(['matched', 'alias'])
+  await env.EVENTS_DB.prepare('UPDATE configuration_entries SET retired=1 WHERE resource_id=?').bind(review.resourceId).run()
+  expect((await audit()).items[0].target).toBe('retired')
+  vi.mocked(fetch).mockImplementation(async url => {
+    const page = new URL(String(url)).searchParams.get('page')
+    return Response.json(page ? Array.from({ length: 25 }, (_, i) => ({ ...first, id: Number(page) * 25 + i })) :
+      { id: 12, node_id: 'R_fixture', full_name: 'owner/repo', owner: { id: 13 }, private: false })
+  })
+  expect((await audit()).complete).toBe(false)
+})

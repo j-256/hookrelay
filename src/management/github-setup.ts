@@ -1,3 +1,5 @@
+import { checkProfileSetup } from './github-audit'
+import { handoffProfileFilter } from '../lib/github-handoff'
 import { fetchGitHubWithDeadline } from '../lib/github-http'
 import {
   createRuntimeGitHubAuthentication,
@@ -497,6 +499,7 @@ export async function planGitHubSetup(
     state.revision !== input.revision
   )
     throw conflict()
+  await checkProfileSetup(env, principal, input)
   const destinations = await query<{ retired: number }>({
     sql: "SELECT retired FROM configuration_entries WHERE namespace='SINKS' AND entry_key IN (SELECT 'sink:' || value FROM json_each(?))",
     params: [JSON.stringify(input.sinks)],
@@ -620,6 +623,7 @@ export async function applyGitHubSetup(
       JSON.stringify(savedFence(row))
   )
     throw conflict()
+  if (row.state === 'ready') await checkProfileSetup(env, principal, input)
   const guard = authGuard(auth)
   const query = configurationQuery(env.EVENTS_DB)
   if (row.action === 'create') {
@@ -630,6 +634,7 @@ export async function applyGitHubSetup(
       name: input.name,
       source: 'github',
       enabled: true,
+      ...(input.audit ? { filter: handoffProfileFilter(input.audit.profile) } : {}),
       sinks: input.sinks,
       auth: {
         scheme: 'github-sha256',
