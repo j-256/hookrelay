@@ -50,6 +50,6 @@
     "zod": "^4.6.7"
   },
   "dependencies": {
-    "postal-mime": "^4.3.0"
+    "postal-mime": "^4.3.1"
   }
 }
